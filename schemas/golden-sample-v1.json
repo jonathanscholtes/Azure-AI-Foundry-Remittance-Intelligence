@@ -32,7 +32,8 @@
             "paymentReference": { "type": ["string", "null"] }
           }
         },
-        "issues": { "type": "array", "items": { "type": "string" }, "description": "Expected triage issue ids (e.g. payer:negative_amount_paid). Omit to skip scoring issues." }
+        "issues": { "type": "array", "items": { "type": "string" }, "description": "Expected triage issue ids (e.g. payer:negative_amount_paid). Omit to skip scoring issues." },
+        "linesNotScored": { "type": "boolean", "description": "true: score only the status and metadata - the run's lines are the analyst's question, and expected-lines.csv is ignored." }
       }
     }
   }

@@ -171,7 +171,11 @@ def triage(final_result: dict) -> list[dict]:
     # The expert named why there are no lines (detail behind a link, no remittance): that payer finding
     # below is the answer, not an extraction failure.
     explained_by_expert = bool(resolution.get("threadWarning")) and resolution.get("threadWarning") in warnings
-    if resolution.get("status") in ("rejected", "failed") and line_problem and not expert_found_no_split and not explained_by_expert:
+    # Asked only about the PROs themselves (non-standard, or one listed with different amounts): what it
+    # found belongs in those findings, where the analyst acts on it - not in a separate one.
+    about_pros_only = bool(triggers) and set(triggers) & LINE_TRIGGERS <= _PRO_TRIGGERS
+    unresolved = resolution.get("status") in ("rejected", "failed")
+    if unresolved and line_problem and not expert_found_no_split and not explained_by_expert and not about_pros_only:
         # The ACH Resolution Expert tried; tell the analyst what it suggested and why it was not used.
         explanation = resolution.get("explanation") or ""
         reason = resolution.get("reason") or resolution.get("error") or resolution["status"]
@@ -196,7 +200,10 @@ def triage(final_result: dict) -> list[dict]:
             continue  # reported as the payer finding below
         flagged = with_warning(code, trusted)
         if flagged:
-            issues.append(_issue(f"data:{code}", "data_quality", code, _count(len(flagged), *noun), _count(len(flagged), *title), flagged))
+            issue = _issue(f"data:{code}", "data_quality", code, _count(len(flagged), *noun), _count(len(flagged), *title), flagged)
+            if code == "invalid_pro_number":
+                _describe_invalid_pros(issue, flagged, resolution if unresolved and "invalid_pro_number" in (triggers or []) else None)
+            issues.append(issue)
     # Several payments in one email each carry their own date, reference and amount, so the sources
     # disagreeing on those - and the lines exceeding the one stated total - are expected, not data to
     # correct: they are folded into the multiple-payments finding.
@@ -233,7 +240,7 @@ def triage(final_result: dict) -> list[dict]:
             _count(len(zero), "zero-amount line", "zero-amount lines"), f"{_count(len(zero), 'payment line', 'payment lines')} paid at $0.00", zero,
         ))
     conflicted = {str(line.get("proInvoiceNumber")) for line in with_warning("conflicting_amount_for_pro", trusted)}
-    if conflicted:
+    if conflicted and "repeated_pro_confirmed_by_expert" not in warnings:
         group = [line for line in trusted if str(line.get("proInvoiceNumber")) in conflicted]
         issues.append(_issue(
             "payer:conflicting_payment_line", "payer", "conflicting_payment_line",
@@ -352,17 +359,76 @@ def triage(final_result: dict) -> list[dict]:
     # Any other blocking warning still gets an owner rather than being dropped.
     known = {issue["code"] for issue in issues} | set(EXTRACTION_WARNINGS) | set(METADATA_WARNINGS) | set(data_line_warnings()) | {
         "payment_total_mismatch", "payment_total_not_provided", "line_not_grounded", "conflicting_amount_for_pro",
-        "amounts_not_itemized", "payment_detail_proven_by_total",
+        "amounts_not_itemized", "payment_detail_proven_by_total", "table_role_decided_by_decision1",
+        "pro_number_taken_from_line_reference",
         "amount_normalized_from_edi_addenda", "payment_total_derived_from_subtotals", "remittance_date_derived_from_schedule",
         "spreadsheet_no_paid_amounts", "spreadsheet_not_payment_detail", "column_mapping_differs_from_rules",
-        "column_mapping_unverified", "resolved_by_expert", "pro_paid_across_payments",
-        "remittance_date_derived_from_subject", "remittance_date_resolved_by_expert", "payment_reference_resolved_by_expert",
+        "column_mapping_unverified", "resolved_by_expert", "pro_paid_across_payments", "repeated_pro_confirmed_by_expert",
+        "remittance_date_derived_from_subject", "remittance_date_from_email_sent_date", "payment_total_from_single_line",
+        "remittance_date_resolved_by_expert", "payment_reference_resolved_by_expert",
     }
     for code in sorted(warnings - known):
         if code.startswith("conflicting_") and code.endswith("_within_candidate"):
             continue
+        # Cell- or row-located notes ("row_14:total_or_subtotal_row_skipped", "Sheet1!E17:formula_unresolved")
+        # are detail: informational, or already reported by the line they affect.
+        if ":" in code and (code.startswith("row_") or "!" in code.split(":", 1)[0]):
+            continue
         issues.append(_issue(f"data:{code}", "data_quality", code, code.replace("_", " ").capitalize(), code.replace("_", " ")))
     return issues
+
+
+_PRO_TRIGGERS = {"invalid_pro_number", "conflicting_payment_line"}
+_NOT_APPLIED = {
+    "drops_trusted_lines": "its answer also changed other lines",
+    "not_reconciled": "its lines did not add up to the payment",
+    "expert_could_not_resolve": "it could not account for every line",
+}
+MAX_LISTED = 5
+
+
+def _cents(value):
+    try:
+        return round(abs(float(value)), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _describe_invalid_pros(issue: dict, flagged: list[dict], resolution: dict | None) -> None:
+    """Name the non-standard identifiers and, when the ACH Resolution Expert looked at them, what it
+    found: a PRO on the same row (a suggestion to confirm - code did not accept its answer) or none."""
+    from validation.remittance_validator import normalize_pro
+
+    written = [str(line.get("rawProInvoiceNumber") or line.get("proInvoiceNumber") or "") for line in flagged]
+    listed = ", ".join(written[:MAX_LISTED]) + (f" (+{len(written) - MAX_LISTED} more)" if len(written) > MAX_LISTED else "")
+    issue["title"] = f"{issue['title']}: {listed}."
+    if resolution is None:
+        return
+    suggestions = []
+    for line, raw in zip(flagged, written):
+        source, amount = (line.get("source") or {}).get("candidateId"), _cents(line.get("amountPaid"))
+        for proposed in resolution.get("corrections") or resolution.get("proposal") or []:
+            pro = str(proposed.get("pro") or "").strip()
+            # The same row: same source and amount - or the same payment read from another source, whose
+            # row (the evidence) quotes the identifier as extraction read it.
+            same_row = proposed.get("sourceId") == source or (raw and raw in str(proposed.get("evidence") or ""))
+            if same_row and _cents(proposed.get("amount")) == amount and pro != raw and normalize_pro(pro)[2] is None:
+                suggestions.append(f"{raw} -> {pro}")
+                break
+    lookup = "look up the identifier in AR (it may be the payer's invoice, batch or reference number) and enter the PRO"
+    if suggestions:
+        reason = str(resolution.get("reason") or "")
+        why = _NOT_APPLIED.get(reason) or ("the PRO and amount could not be confirmed together in the source"
+                                           if reason.startswith("line_not_grounded") else reason.replace("_", " "))
+        shown = ", ".join(suggestions[:MAX_LISTED]) + (f" (+{len(suggestions) - MAX_LISTED} more)" if len(suggestions) > MAX_LISTED else "")
+        issue["title"] += (f" The ACH Resolution Expert found a PRO on the same row for {_count(len(suggestions), 'line', 'lines')}: "
+                           f"{shown} - not applied automatically because {why}.")
+        issue["action"] = ("Confirm each suggested PRO against its row in the source and correct the line"
+                           + (f"; for the others, {lookup}" if len(suggestions) < len(flagged) else "") + ". Then re-validate.")
+    else:
+        note = str(resolution.get("explanation") or "").strip()
+        issue["title"] += " The ACH Resolution Expert proposed no corrected PRO for these lines" + (f". Its note: {note}" if note else ".")
+        issue["action"] = f"For each line, {lookup}. Then re-validate."
 
 
 # Rules-based findings for the issues we own (extraction and data quality).

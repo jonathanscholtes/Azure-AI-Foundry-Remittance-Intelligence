@@ -29,6 +29,14 @@ param receivingOrgAliases string = ''
 param proMinDigits string = ''
 param proMaxDigits string = ''
 param proStripSuffixes string = ''
+param proReferenceSeparators string = ''
+param proRemoveCharacters string = ''
+@description('Content Understanding analyzer the Function app uses (CONTENT_UNDERSTANDING_ANALYZER_ID in .env).')
+param contentUnderstandingAnalyzerId string = 'ach.remittance.v1'
+@description('Decision-1 judges statement-like sheets with the email context: on | empty (INTAKE_DECISION_TABLE_ROLE in .env).')
+param intakeDecisionTableRole string = ''
+@description('A PRO listed with different amounts completes when the expert confirms it and the total reconciles: true | empty (REPEATED_PRO_COMPLETES in .env).')
+param repeatedProCompletes string = ''
 param proSuffixExamples string = ''
 
 @description('Deploy the operations and cost dashboard (Azure Monitor dashboards with Grafana).')
@@ -188,6 +196,11 @@ module functionApp 'core/host/functionapp.bicep' = {
     proMinDigits: proMinDigits
     proMaxDigits: proMaxDigits
     proStripSuffixes: proStripSuffixes
+    proReferenceSeparators: proReferenceSeparators
+    proRemoveCharacters: proRemoveCharacters
+    contentUnderstandingAnalyzerId: contentUnderstandingAnalyzerId
+    intakeDecisionTableRole: intakeDecisionTableRole
+    repeatedProCompletes: repeatedProCompletes
     proSuffixExamples: proSuffixExamples
     managedIdentityId: identity.outputs.managedIdentityId
     managedIdentityClientId: identity.outputs.managedIdentityClientId
@@ -299,5 +312,5 @@ output contentUnderstandingResourceName string = contentUnderstanding.outputs.re
 output contentUnderstandingEndpoint string = contentUnderstanding.outputs.endpoint
 output contentUnderstandingCompletionDeploymentName string = contentUnderstanding.outputs.completionDeploymentName
 output contentUnderstandingEmbeddingDeploymentName string = contentUnderstanding.outputs.embeddingDeploymentName
-output contentUnderstandingAnalyzerId string = 'ach.remittance.v1'
+output contentUnderstandingAnalyzerId string = contentUnderstandingAnalyzerId
 output intakeDecisionDeployment string = contentUnderstanding.outputs.decisionDeploymentName

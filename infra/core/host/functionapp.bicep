@@ -32,6 +32,11 @@ param receivingOrgAliases string = ''
 param proMinDigits string = ''
 param proMaxDigits string = ''
 param proStripSuffixes string = ''
+param proReferenceSeparators string = ''
+param proRemoveCharacters string = ''
+param contentUnderstandingAnalyzerId string = 'ach.remittance.v1'
+param intakeDecisionTableRole string = ''
+param repeatedProCompletes string = ''
 param proSuffixExamples string = ''
 param functionSubnetResourceId string = ''
 param tags object = {}
@@ -200,6 +205,22 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
           value: proStripSuffixes
         }
         {
+          name: 'PRO_REFERENCE_SEPARATORS'
+          value: proReferenceSeparators
+        }
+        {
+          name: 'PRO_REMOVE_CHARACTERS'
+          value: proRemoveCharacters
+        }
+        {
+          name: 'INTAKE_DECISION_TABLE_ROLE'
+          value: intakeDecisionTableRole
+        }
+        {
+          name: 'REPEATED_PRO_COMPLETES'
+          value: repeatedProCompletes
+        }
+        {
           name: 'PRO_SUFFIX_EXAMPLES'
           value: proSuffixExamples
         }
@@ -217,7 +238,7 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
         }
         {
           name: 'CONTENT_UNDERSTANDING_ANALYZER_ID'
-          value: 'ach.remittance.v1'
+          value: contentUnderstandingAnalyzerId
         }
         {
           name: 'RECONCILIATION_TOLERANCE'

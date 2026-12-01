@@ -19,6 +19,11 @@ param(
     [string]$ProMinDigits = $env:PRO_MIN_DIGITS,
     [string]$ProMaxDigits = $env:PRO_MAX_DIGITS,
     [string]$ProStripSuffixes = $env:PRO_STRIP_SUFFIXES,
+    [string]$ProReferenceSeparators = $env:PRO_REFERENCE_SEPARATORS,
+    [string]$ProRemoveCharacters = $env:PRO_REMOVE_CHARACTERS,
+    [string]$ContentUnderstandingAnalyzerId = $env:CONTENT_UNDERSTANDING_ANALYZER_ID,
+    [string]$IntakeDecisionTableRole = $env:INTAKE_DECISION_TABLE_ROLE,
+    [string]$RepeatedProCompletes = $env:REPEATED_PRO_COMPLETES,
     [string]$ProSuffixExamples = $env:PRO_SUFFIX_EXAMPLES,
 
     # Private networking: restrict Storage to private endpoints and VNet-integrate the Function and
@@ -45,6 +50,12 @@ if ([string]::IsNullOrEmpty($ReceivingOrgAliases)) { $ReceivingOrgAliases = $env
 if ([string]::IsNullOrEmpty($ProMinDigits)) { $ProMinDigits = $env:PRO_MIN_DIGITS }
 if ([string]::IsNullOrEmpty($ProMaxDigits)) { $ProMaxDigits = $env:PRO_MAX_DIGITS }
 if ([string]::IsNullOrEmpty($ProStripSuffixes)) { $ProStripSuffixes = $env:PRO_STRIP_SUFFIXES }
+if ([string]::IsNullOrEmpty($ProReferenceSeparators)) { $ProReferenceSeparators = $env:PRO_REFERENCE_SEPARATORS }
+if ([string]::IsNullOrEmpty($ProRemoveCharacters)) { $ProRemoveCharacters = $env:PRO_REMOVE_CHARACTERS }
+if ([string]::IsNullOrEmpty($ContentUnderstandingAnalyzerId)) { $ContentUnderstandingAnalyzerId = $env:CONTENT_UNDERSTANDING_ANALYZER_ID }
+if ([string]::IsNullOrEmpty($ContentUnderstandingAnalyzerId)) { $ContentUnderstandingAnalyzerId = 'ach.remittance.v1' }
+if ([string]::IsNullOrEmpty($IntakeDecisionTableRole)) { $IntakeDecisionTableRole = $env:INTAKE_DECISION_TABLE_ROLE }
+if ([string]::IsNullOrEmpty($RepeatedProCompletes)) { $RepeatedProCompletes = $env:REPEATED_PRO_COMPLETES }
 if ([string]::IsNullOrEmpty($ProSuffixExamples)) { $ProSuffixExamples = $env:PRO_SUFFIX_EXAMPLES }
 Assert-Command az
 
@@ -222,12 +233,17 @@ $deployArgs = @(
         "proMinDigits=$ProMinDigits",
         "proMaxDigits=$ProMaxDigits",
         "proStripSuffixes=$ProStripSuffixes",
-        "proSuffixExamples=$ProSuffixExamples"
+        "proReferenceSeparators=$ProReferenceSeparators",
+        "proRemoveCharacters=$ProRemoveCharacters",
+        "proSuffixExamples=$ProSuffixExamples",
+        "contentUnderstandingAnalyzerId=$ContentUnderstandingAnalyzerId",
+        "intakeDecisionTableRole=$IntakeDecisionTableRole",
+        "repeatedProCompletes=$RepeatedProCompletes"
 )
 if (-not $WhatIf) { $deployArgs += @("--output", "none") }
 
-if ($ProMinDigits -or $ProMaxDigits -or $ProStripSuffixes) {
-    Write-Host ("[infra] PRO rules: {0}-{1} digits, strip suffixes [{2}]" -f $(if ($ProMinDigits) { $ProMinDigits } else { 6 }), $(if ($ProMaxDigits) { $ProMaxDigits } else { 12 }), $ProStripSuffixes) -ForegroundColor Green
+if ($ProMinDigits -or $ProMaxDigits -or $ProStripSuffixes -or $ProReferenceSeparators) {
+    Write-Host ("[infra] PRO rules: {0}-{1} digits, strip suffixes [{2}], reference separators [{3}]" -f $(if ($ProMinDigits) { $ProMinDigits } else { 6 }), $(if ($ProMaxDigits) { $ProMaxDigits } else { 12 }), $ProStripSuffixes, $ProReferenceSeparators) -ForegroundColor Green
 }
 else {
     Write-Host "[infra] PRO_* not set (.env): neutral PRO rules (6-12 digits, no suffixes). Suffixed PROs will be flagged for review." -ForegroundColor Yellow

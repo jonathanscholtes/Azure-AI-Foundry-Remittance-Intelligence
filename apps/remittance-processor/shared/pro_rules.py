@@ -2,10 +2,15 @@
 
     PRO_MIN_DIGITS / PRO_MAX_DIGITS  length of a valid PRO after suffixes are removed (default 6 / 12)
     PRO_STRIP_SUFFIXES               comma-separated trailing suffixes removed before validating
+    PRO_REFERENCE_SEPARATORS         comma-separated separators after which the rest of an identifier is a
+                                     payer's reference ("0090000010__123456" -> "0090000010"); applied only
+                                     when the part before it is a valid PRO
+    PRO_REMOVE_CHARACTERS            comma-separated characters written inside a PRO ("123456-7" -> "1234567");
+                                     removed only when the result is a valid PRO
     PRO_SUFFIX_EXAMPLES              comma-separated suffixes quoted in review guidance
 
 Deployed from ``.env`` (git-ignored) to the Function app settings, like RECEIVING_ORG_ALIASES. Unset
-means neutral rules: 6-12 digits, no suffixes. App settings are fixed for the life of the process, so
+means neutral rules: 6-12 digits, no suffixes, no reference separators. App settings are fixed for the life of the process, so
 reading them is deterministic inside the Durable orchestrator.
 """
 
@@ -37,6 +42,8 @@ def rules(env: Mapping[str, str] | None = None) -> dict:
         "minDigits": _int(env.get("PRO_MIN_DIGITS"), DEFAULT_MIN_DIGITS),
         "maxDigits": _int(env.get("PRO_MAX_DIGITS"), DEFAULT_MAX_DIGITS),
         "stripSuffixes": _list(env.get("PRO_STRIP_SUFFIXES")),
+        "referenceSeparators": _list(env.get("PRO_REFERENCE_SEPARATORS")),
+        "removeCharacters": _list(env.get("PRO_REMOVE_CHARACTERS")),
         "suffixExamples": _list(env.get("PRO_SUFFIX_EXAMPLES")),
     }
 

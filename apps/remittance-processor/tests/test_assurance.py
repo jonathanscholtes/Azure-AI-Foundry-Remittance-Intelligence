@@ -69,6 +69,13 @@ class TriageTests(unittest.TestCase):
         self.assertIn("no split", issues[0]["title"])  # the expert's reasoning, folded in
         self.assertEqual(fuse([], run)["headline"], "One payment, no amounts for 3 PROs")
 
+    def test_located_spreadsheet_notes_are_not_issues(self):
+        run = {**FINAL, "quality": {**FINAL["quality"],
+                                    "warnings": ["payment_total_mismatch", "row_14:total_or_subtotal_row_skipped", "Sheet1!E17:formula_unresolved"]}}
+        codes = [issue["code"] for issue in triage(run)]
+        self.assertNotIn("row_14:total_or_subtotal_row_skipped", codes)
+        self.assertNotIn("Sheet1!E17:formula_unresolved", codes)
+
     def test_splits_issues_by_owner_with_the_lines_involved(self):
         issues = {issue["id"]: issue for issue in triage(MIXED)}
         self.assertEqual(issues["data:invalid_pro_number"]["kind"], "data_quality")
@@ -124,6 +131,35 @@ class TriageTests(unittest.TestCase):
         self.assertIn("confirmed the lines: Two separate transfers.", issues[0]["title"])
         rejected = {**FINAL, "resolution": {"status": "rejected", "reason": "not_reconciled", "explanation": "x"}}
         self.assertIn("extraction:resolution_unresolved", [i["id"] for i in triage(rejected)])
+
+    def test_the_experts_pro_check_is_told_in_the_pro_finding(self):
+        bad = lambda raw, amount: {"proInvoiceNumber": None, "rawProInvoiceNumber": raw, "amountPaid": amount,
+                                   "source": {"candidateId": "doc-001"}, "warnings": ["invalid_pro_number"]}
+        final = {"remittanceMetadata": {"paymentTotal": 30.0}, "paymentLines": [bad("INV-5001", 10.0), bad("BATCH 77", 20.0)],
+                 "quality": {"totalDifference": 0.0, "warnings": ["invalid_pro_number"]}}
+        nothing = {**final, "resolution": {"status": "rejected", "reason": "expert_could_not_resolve", "lineProblem": True,
+                                           "triggers": ["invalid_pro_number"], "explanation": "No PRO is printed on these rows.",
+                                           "proposal": []}}
+        issues = triage(nothing)
+        self.assertEqual([i["id"] for i in issues], ["data:invalid_pro_number"])  # no separate "could not resolve"
+        self.assertIn(": INV-5001, BATCH 77.", issues[0]["title"])
+        self.assertIn("proposed no corrected PRO for these lines. Its note: No PRO is printed on these rows.", issues[0]["title"])
+        self.assertIn("look up the identifier in AR", rule_finding(issues[0])["recommendedAction"])
+        # A PRO it found on the same row is a suggestion to confirm, with why code did not apply it.
+        found = {**nothing, "resolution": {**nothing["resolution"], "reason": "drops_trusted_lines", "corrections": [
+            {"sourceId": "doc-001", "pro": "00912345670", "amount": 10.0, "evidence": "row 1"}]}}
+        issue = triage(found)[0]
+        self.assertIn("INV-5001 -> 00912345670", issue["title"])
+        self.assertIn("because its answer also changed other lines", issue["title"])
+        self.assertIn("Confirm each suggested PRO", issue["action"])
+        self.assertIn("for the others, look up", issue["action"])
+        # The same payment read from another source: linked by the identifier quoted in its row.
+        other = {**nothing, "resolution": {**nothing["resolution"], "corrections": [
+            {"sourceId": "doc-002", "pro": "00912345671", "amount": 20.0, "evidence": "Document BATCH 77; Legal Number 00912345671"},
+            {"sourceId": "doc-002", "pro": "00912345672", "amount": 10.0, "evidence": "Document OTHER-1"}]}}
+        issue = triage(other)[0]
+        self.assertIn("BATCH 77 -> 00912345671", issue["title"])
+        self.assertNotIn("00912345672", issue["title"])
 
     def test_payer_recommendation_makes_one_decision_for_the_analyst(self):
         payer = {"value": "Contoso", "sourceId": "doc-003", "evidence": "Remit from: Contoso", "reason": "The remitter on the advice."}

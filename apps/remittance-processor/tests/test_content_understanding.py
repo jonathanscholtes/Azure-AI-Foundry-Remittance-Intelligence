@@ -394,6 +394,19 @@ class GroundingTests(unittest.TestCase):
         lines = [{"proInvoiceNumber": "001234567", "amountPaid": 105.25}, {"proInvoiceNumber": "001234568", "amountPaid": 20}]
         self.assertEqual(ground_lines(lines, markdown), 0)
 
+    def test_a_pro_after_its_amount_in_an_html_row_is_grounded(self):
+        # The PRO is the last column: its amount comes first in the row.
+        markdown = ("<table><tr><th>Ref #</th><th>Amount</th><th>PRO</th></tr>\n"
+                    "<tr><td>1.<br>51001</td>\n<td>210.40</td>\n<td>00912345670</td></tr>\n"
+                    "<tr><td>2.<br>51002</td>\n<td>75.00</td>\n<td>00912345671</td></tr></table>")
+        lines = [{"proInvoiceNumber": "00912345670", "amountPaid": 210.40}, {"proInvoiceNumber": "00912345671", "amountPaid": 75}]
+        self.assertEqual(ground_lines(lines, markdown), 0)
+        # Another row's amount is still refused.
+        self.assertEqual(ground_lines([{"proInvoiceNumber": "00912345671", "amountPaid": 210.40}], markdown), 1)
+        # Rows merged into one (two identifiers of the PRO's shape) prove nothing.
+        merged = "<table><tr><td>210.40</td>\n<td>75.00</td>\n<td>00912345670</td>\n<td>00912345671</td></tr></table>"
+        self.assertEqual(ground_lines([{"proInvoiceNumber": "00912345671", "amountPaid": 210.40}], merged), 1)
+
     def test_hallucinated_pro_is_flagged_and_no_markdown_skips(self):
         lines = [{"proInvoiceNumber": "99999999999", "amountPaid": 654.83}]
         self.assertEqual(ground_lines(lines, CELL_PER_LINE), 1)

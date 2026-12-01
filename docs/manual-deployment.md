@@ -92,7 +92,7 @@ $TAGS     = "workload=ach-remittance-intelligence", "environment=$ENV_NAME"
 
 # Organization settings (see the Deployment Guide, Step 3). Leave empty for neutral rules.
 $RECEIVING_ORG_ALIASES = ""
-$PRO_MIN_DIGITS = ""; $PRO_MAX_DIGITS = ""; $PRO_STRIP_SUFFIXES = ""; $PRO_SUFFIX_EXAMPLES = ""
+$PRO_MIN_DIGITS = ""; $PRO_MAX_DIGITS = ""; $PRO_STRIP_SUFFIXES = ""; $PRO_REFERENCE_SEPARATORS = ""; $PRO_REMOVE_CHARACTERS = ""; $PRO_SUFFIX_EXAMPLES = ""; $REPEATED_PRO_COMPLETES = ""
 ```
 
 > The automated deployment derives the token with Bicep's `uniqueString(subscription, resource group, environment)`. Any lowercase alphanumeric suffix works for a manual deployment; keep it for the life of the environment.
@@ -477,7 +477,8 @@ az rest --method put --body "@function.json" `
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | from step 5 |
 | `MAX_MSG_SIZE_MB` / `RECONCILIATION_TOLERANCE` | `25` / `0.01` |
 | `RECEIVING_ORG_ALIASES` | the receiving organization's names (organization setting) |
-| `PRO_MIN_DIGITS`, `PRO_MAX_DIGITS`, `PRO_STRIP_SUFFIXES`, `PRO_SUFFIX_EXAMPLES` | your PRO rules; empty = neutral (6–12 digits, no suffixes) |
+| `PRO_MIN_DIGITS`, `PRO_MAX_DIGITS`, `PRO_STRIP_SUFFIXES`, `PRO_REFERENCE_SEPARATORS`, `PRO_REMOVE_CHARACTERS`, `PRO_SUFFIX_EXAMPLES` | your PRO rules; empty = neutral (6–12 digits, no suffixes) |
+| `REPEATED_PRO_COMPLETES` | `true` to complete a run whose PRO repeats with different amounts once the ACH Resolution Expert confirms it and the total reconciles; empty = review |
 
 ```powershell
 $BLOB  = "https://$ST_NAME.blob.core.windows.net/"
@@ -498,7 +499,8 @@ az functionapp config appsettings set -g $RG -n $FUNC_NAME --output none --setti
   "CONTENT_UNDERSTANDING_ENDPOINT=$FOUNDRY_ENDPOINT" "CONTENT_UNDERSTANDING_ANALYZER_ID=ach.remittance.v1" `
   "APPLICATIONINSIGHTS_CONNECTION_STRING=$APPI_CONN" "MAX_MSG_SIZE_MB=25" "RECONCILIATION_TOLERANCE=0.01" `
   "RECEIVING_ORG_ALIASES=$RECEIVING_ORG_ALIASES" `
-  "PRO_MIN_DIGITS=$PRO_MIN_DIGITS" "PRO_MAX_DIGITS=$PRO_MAX_DIGITS" "PRO_STRIP_SUFFIXES=$PRO_STRIP_SUFFIXES" "PRO_SUFFIX_EXAMPLES=$PRO_SUFFIX_EXAMPLES"
+  "PRO_MIN_DIGITS=$PRO_MIN_DIGITS" "PRO_MAX_DIGITS=$PRO_MAX_DIGITS" "PRO_STRIP_SUFFIXES=$PRO_STRIP_SUFFIXES" "PRO_REFERENCE_SEPARATORS=$PRO_REFERENCE_SEPARATORS" "PRO_REMOVE_CHARACTERS=$PRO_REMOVE_CHARACTERS" "PRO_SUFFIX_EXAMPLES=$PRO_SUFFIX_EXAMPLES" `
+  "REPEATED_PRO_COMPLETES=$REPEATED_PRO_COMPLETES"
 ```
 
 > The code is published in [step 18](#18-publish-the-function-app), after the analyzer and agents exist.

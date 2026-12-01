@@ -23,5 +23,17 @@
       "no_remittance": "No payment information at all.",
       "cannot_tell": "Not enough information to decide."
     }
+  },
+  "tableRole": {
+    "_comment": "Asked only for a spreadsheet the ACH Extraction Expert read as a statement (it sees the table alone). Decision-1 judges it with the email's context; code then requires the chosen column to add up exactly to the stated payment. Enabled by the INTAKE_DECISION_TABLE_ROLE setting.",
+    "maxExcerptChars": 1200,
+    "instructions": "The email states a payment of {statedTotal}. Judging from the email excerpt and the table (its header and first rows), what does the table in {name} list?",
+    "criteria": {
+      "payment_detail": "The invoices or PROs this payment pays - a remittance or payment detail, even if its columns are labelled as charges, invoice totals or due dates.",
+      "amounts_owed": "Open items or amounts still owed - a statement or AR aging that does not record this payment.",
+      "other": "Something else."
+    },
+    "columnInstructions": "Which column of the table in {name} holds the amount paid for each row?",
+    "noColumn": "No column holds the amounts paid."
   }
 }

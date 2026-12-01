@@ -14,6 +14,9 @@ import re
 from shared import usage
 
 _client = None
+# A burst of runs exhausts a deployment's tokens-per-minute quota for a minute or so: retry a 429 (the
+# client waits as long as the service's retry-after says) instead of losing the expert for the run.
+MAX_RETRIES = 6
 
 
 def _openai_client():
@@ -26,7 +29,7 @@ def _openai_client():
             endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
             credential=DefaultAzureCredential(),
         )
-        _client = project.get_openai_client()
+        _client = project.get_openai_client().with_options(max_retries=MAX_RETRIES)
     return _client
 
 

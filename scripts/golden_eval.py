@@ -12,6 +12,9 @@ service responses. Without the setting it is samples/golden/ (git-ignored). One 
         expected.json               expected metadata, status, triage issues (schemas/golden-sample-v1.json)
         expected-lines.csv          expected payment lines: pro,amount (one row per line, raw PRO as written)
 
+A label with "linesNotScored": true scores only the status and metadata - for a run whose lines are
+the analyst's question (a collections thread quoting invoices), where no line set is "right".
+
 Commands:
     add      copy a message into the set and draft its labels from the current pipeline output
              (labels start unverified - a person must check them against the source, then `verify`)
@@ -410,8 +413,8 @@ def _same(field: str, expected, actual) -> bool:
 
 def score(sample: Path, label: dict, output: dict) -> dict:
     expected = label.get("expected") or {}
-    want = Counter(line_key(line) for line in read_expected_lines(sample))
     got = Counter(line_key(line) for line in output.get("lines") or [])
+    want = got if expected.get("linesNotScored") else Counter(line_key(line) for line in read_expected_lines(sample))
     matched = want & got
     missing = want - got
     extra = got - want

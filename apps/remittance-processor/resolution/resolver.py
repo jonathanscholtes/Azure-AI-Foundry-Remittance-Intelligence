@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation
@@ -35,7 +36,15 @@ LINE_TRIGGERS = {
     "content_understanding_analysis_failed",
     "column_mapping_needs_review",
     "spreadsheet_total_mismatch",
+    # A line whose identifier fails the PRO format: the expert may find the PRO printed elsewhere on it.
+    "invalid_pro_number",
+    # A PRO on several lines with different amounts - asked only when the repeated-PRO policy is on.
+    "conflicting_payment_line",
 }
+# Policy: a PRO the payer lists on several lines with different amounts (paid in parts, a charge and
+# its correction) completes when the expert confirms the lines as written and the total reconciles.
+# Off (unset): such runs stay in review.
+REPEATED_PRO_SETTING = "REPEATED_PRO_COMPLETES"
 # The run's details: field -> the review reasons that put it in question.
 DETAIL_TRIGGERS = {
     "payerName": {"conflicting_payerName", "missing_payer_name", "payer_name_matches_payee"},
@@ -45,7 +54,8 @@ DETAIL_TRIGGERS = {
 # A missing date alone is only a note - not worth a reasoning call on a clean run. It is included
 # when the expert runs anyway, and calls the expert on its own when the run already needs review
 # for another reason (the analyst then gets the date filled, with evidence).
-SECONDARY_TRIGGERS = {"missing_remittance_date": "remittanceDate"}
+# A date taken from the email's sent date is a stand-in the expert may replace with an evidenced one.
+SECONDARY_TRIGGERS = {"missing_remittance_date": "remittanceDate", "remittance_date_from_email_sent_date": "remittanceDate"}
 # Runs where filling a single date makes no sense: each payment has its own, or there is no remittance.
 _NO_DATE_RESOLUTION = {"multiple_payments_in_email", "no_remittance_in_email"}
 # Thread kinds (Decision-1, confident) that stay with the analyst: the expert never resolves lines.
@@ -71,6 +81,8 @@ def needs_resolution(warnings: list[str], *, requires_review: bool = False) -> l
 
     present = set(warnings or [])
     triggers = present & TRIGGERS
+    if not repeated_pros_complete():
+        triggers.discard("conflicting_payment_line")
     # A collections inquiry or an email with no remittance is the analyst's question, not an extraction
     # gap: recovering lines cannot answer it, and an accepted line proposal is re-validated without the
     # thread classification - so it could release the run. Only the details (payer, date) are asked.
@@ -83,6 +95,10 @@ def needs_resolution(warnings: list[str], *, requires_review: bool = False) -> l
     if triggers or (requires_review and not present & _NO_DATE_RESOLUTION):
         triggers |= present & set(SECONDARY_TRIGGERS)
     return sorted(triggers)
+
+
+def repeated_pros_complete() -> bool:
+    return os.environ.get(REPEATED_PRO_SETTING, "").strip().lower() in ("1", "true", "yes")
 
 
 def header_text(message: dict) -> str:
@@ -145,6 +161,13 @@ def apply_resolution(final_result: dict, resolved: dict) -> dict:
         add(final_result, "resolved_by_expert", blocking=False)
     elif resolved.get("threadWarning"):  # confirmed lines, or no lines with the reason named
         add(final_result, resolved["threadWarning"], blocking=True)
+    if resolved.get("repeatedPros"):  # verified by confirmed_repeats on this result
+        quality = final_result["quality"]
+        quality["warnings"] = sorted((set(quality["warnings"]) - {"conflicting_payment_line"}) | {"repeated_pro_confirmed_by_expert"})
+        quality["reviewReasons"] = sorted(set(quality.get("reviewReasons") or []) - {"conflicting_payment_line"})
+        quality["notes"] = sorted(set(quality.get("notes") or []) | {"repeated_pro_confirmed_by_expert"})
+        quality["requiresReview"] = bool(quality["reviewReasons"])
+        final_result["status"] = "ReviewRequired" if quality["requiresReview"] else "Extracted"
     applied = ((resolved.get("details") or {}).get("applied")) or {}
     if applied:
         quality = final_result["quality"]
@@ -215,6 +238,8 @@ def build_case(final_result: dict, extractions: list[dict], triggers: list[str],
         "remittanceDate": metadata.get("remittanceDate"),
         "paymentReference": metadata.get("paymentReference"),
         "problems": triggers,
+        # The carrier's PRO format, for a line whose identifier fails it (invalid_pro_number).
+        "proFormat": _pro_format(),
         "lineProblem": bool(set(triggers) & LINE_TRIGGERS),
         "detailsInQuestion": sorted(fields),
         # The receiving company (never the payer) and what each source said for a disputed detail.
@@ -243,6 +268,13 @@ def build_case(final_result: dict, extractions: list[dict], triggers: list[str],
             for item in extractions
         ],
     }
+
+
+def _pro_format() -> dict:
+    from shared import pro_rules
+
+    rules = pro_rules.rules()
+    return {"minDigits": rules["minDigits"], "maxDigits": rules["maxDigits"], "suffixesRemoved": list(rules["stripSuffixes"])}
 
 
 def make_tools(texts: SourceTexts, stated_total) -> dict:
@@ -343,14 +375,24 @@ def gate(proposal: dict, extractions: list[dict], texts: SourceTexts, validate) 
         if _is_trusted(line)
     )
     dropped = trusted - proposed
-    if dropped:
+    set_aside = _whole_sources_set_aside(lines, extractions, dropped, validate) if dropped else []
+    if set_aside is None:
         return {"accepted": False, "reason": "drops_trusted_lines",
                 "dropped": [f"{source} {amount}" for (source, amount) in list(dropped.elements())[:10]]}
+    from validation.remittance_validator import normalize_pro
+
+    written = {(item["candidateId"], str(line.get("proInvoiceNumber") or "").strip())
+               for item in extractions for line in (item.get("normalized") or {}).get("paymentLines") or []}
     by_source: dict[str, list[dict]] = {}
     for line in lines:
         source_id = str(line.get("sourceId"))
         if source_id not in texts.by_id:
             return {"accepted": False, "reason": f"unknown_source:{source_id}"}
+        # A PRO the expert corrected (not one extraction read in that source) must pass the PRO format:
+        # swapping one invalid identifier for another fixes nothing.
+        pro = str(line.get("pro") or "").strip()
+        if (source_id, pro) not in written and normalize_pro(pro)[2]:
+            return {"accepted": False, "reason": f"corrected_pro_not_valid:{pro}"}
         candidate = {"proInvoiceNumber": str(line.get("pro") or ""), "amountPaid": line.get("amount"),
                      "source": {"candidateId": source_id, "method": "resolution_expert", "evidence": str(line.get("evidence") or "")[:300]},
                      "confidence": None}
@@ -367,7 +409,71 @@ def gate(proposal: dict, extractions: list[dict], texts: SourceTexts, validate) 
     check = validate([item["normalized"] for item in resolved])
     if not (check.get("quality") or {}).get("isReconciled"):
         return {"accepted": False, "reason": "not_reconciled"}
-    return {"accepted": True, "reason": "grounded_and_reconciled", "extractions": resolved}
+    return {"accepted": True, "reason": "grounded_and_reconciled", "extractions": resolved, "setAside": set_aside}
+
+
+def pro_corrections(proposal: dict, extractions: list[dict]) -> list[dict]:
+    """The proposal's lines whose PRO is not one extraction read in that source (pure - audit)."""
+    written = {(item["candidateId"], str(line.get("proInvoiceNumber") or "").strip())
+               for item in extractions for line in (item.get("normalized") or {}).get("paymentLines") or []}
+    return [
+        {"sourceId": str(line.get("sourceId")), "pro": str(line.get("pro") or "").strip(), "amount": line.get("amount"),
+         "evidence": str(line.get("evidence") or "")[:200]}
+        for line in proposal.get("lines") or []
+        if (str(line.get("sourceId")), str(line.get("pro") or "").strip()) not in written
+    ]
+
+
+def confirmed_repeats(proposal: dict, result: dict) -> list[str] | None:
+    """The repeated-PRO policy: a PRO the payer lists on several lines with different amounts completes
+    when the expert confirmed it - named it in repeatedPros and kept its lines as the run has them - each
+    of its lines is trusted, all are in one source, and the run's total reconciles to the cent. Returns
+    the PROs, or None (the run stays in review)."""
+    from validation.remittance_validator import normalize_pro
+
+    if not repeated_pros_complete() or not (result.get("quality") or {}).get("isReconciled"):
+        return None
+    lines = result.get("paymentLines") or []
+    repeated = {str(line.get("proInvoiceNumber")) for line in lines if "conflicting_amount_for_pro" in (line.get("warnings") or [])}
+    named = {normalize_pro(pro)[0] or str(pro).strip() for pro in proposal.get("repeatedPros") or []}
+    if not repeated or named != repeated:
+        return None
+    group = [line for line in lines if str(line.get("proInvoiceNumber")) in repeated]
+    if not all(_is_trusted(line) for line in group):
+        return None
+    for pro in repeated:
+        if len({(line.get("source") or {}).get("candidateId") for line in group if str(line.get("proInvoiceNumber")) == pro}) != 1:
+            return None  # different amounts in different sources: a real conflict
+    kept = Counter((str(line.get("sourceId")), _amount(line.get("amount"))) for line in proposal.get("lines") or []
+                   if (normalize_pro(line.get("pro"))[0] or str(line.get("pro") or "").strip()) in repeated)
+    run = Counter(((line.get("source") or {}).get("candidateId"), _amount(line.get("amountPaid"))) for line in group)
+    return sorted(repeated) if kept == run else None
+
+
+def _whole_sources_set_aside(lines: list[dict], extractions: list[dict], dropped: Counter, validate) -> list[str] | None:
+    """The one exception to "recovering is allowed, selecting is not": the expert kept one source whole
+    and set aside other sources whole - e.g. a wire confirmation that reconciles, and the older invoices a
+    quoted thread mentions. Allowed only when no trusted line of a kept source is dropped, the kept lines
+    add up exactly to the stated payment, and no set-aside source's trusted lines would do so on their own
+    (then the choice is unambiguous - three equal transfers stay the analyst's). Returns the set-aside
+    source ids, or None when the exception does not apply."""
+    kept = {str(line.get("sourceId")) for line in lines}
+    dropped_sources = {source for source, _ in dropped}
+    if dropped_sources & kept:
+        return None
+    original = validate([item.get("normalized") or {} for item in extractions]) or {}
+    stated = _amount((original.get("remittanceMetadata") or {}).get("paymentTotal"))
+    kept_total = sum((_amount(line.get("amount")) or Decimal("0")) for line in lines)
+    if stated is None or abs(kept_total) != abs(stated):
+        return None
+    for item in extractions:
+        if item["candidateId"] not in dropped_sources:
+            continue
+        trusted_total = sum((_amount(line.get("amountPaid")) or Decimal("0"))
+                            for line in (item.get("normalized") or {}).get("paymentLines") or [] if _is_trusted(line))
+        if abs(trusted_total) == abs(stated):
+            return None  # that source would reconcile too: ambiguous
+    return sorted(dropped_sources)
 
 
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -455,6 +561,7 @@ def details_status(details: dict) -> tuple[str, str]:
 
 # Review reasons cleared when the expert's value for a detail is applied, and the note recorded.
 _DETAIL_CLEARS = {
-    "remittanceDate": ({"conflicting_remittanceDate", "invalid_remittance_date", "missing_remittance_date"}, "remittance_date_resolved_by_expert"),
+    "remittanceDate": ({"conflicting_remittanceDate", "invalid_remittance_date", "missing_remittance_date",
+                        "remittance_date_from_email_sent_date"}, "remittance_date_resolved_by_expert"),
     "paymentReference": ({"conflicting_paymentReference"}, "payment_reference_resolved_by_expert"),
 }

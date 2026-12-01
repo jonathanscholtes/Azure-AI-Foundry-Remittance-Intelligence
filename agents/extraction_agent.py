@@ -1,8 +1,8 @@
 """ACH Extraction Expert - maps the columns of payment tables during the Extraction step.
 
 Called once per table (spreadsheet sheet, HTML table, or plain-text table). It only *reads*: which row
-is the header, which column holds the PRO / invoice, which holds the amount actually paid, and whether
-the table records payments at all. The Function applies the mapping to every row in code and verifies
+is the header, which column holds the PRO / invoice, which holds the amount actually paid, which holds
+the payment reference when one table covers several payments, and whether the table records payments. The Function applies the mapping to every row in code and verifies
 it (rows parse, column types stay consistent, rows sum to the table's Total), so a wrong answer is
 caught rather than published. No tools - the table sample is in the request.
 """
@@ -20,11 +20,12 @@ REASONING_EFFORT = "low"
 OUTPUT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["headerRow", "identifierColumn", "amountPaidColumn", "tableKind", "confidence"],
+    "required": ["headerRow", "identifierColumn", "amountPaidColumn", "paymentColumn", "tableKind", "confidence"],
     "properties": {
         "headerRow": {"type": ["integer", "null"]},
         "identifierColumn": {"type": ["integer", "null"]},
         "amountPaidColumn": {"type": ["integer", "null"]},
+        "paymentColumn": {"type": ["integer", "null"]},
         "tableKind": {"type": "string", "enum": ["payment_detail", "statement_or_open_items", "other"]},
         "confidence": {"type": "number"},
     },
@@ -45,6 +46,9 @@ Return JSON with:
   payment line applies to. NOT a PO, BOL, load, customer or account, check, or statement number.
 - amountPaidColumn: 0-based column of the amount actually paid or applied on each line. NOT the
   amount due, open amount, original or gross invoice amount, balance, discount, or amount withheld.
+- paymentColumn: 0-based column holding each row's PAYMENT reference - an ACH trace or tracking number,
+  check, EFT or payment number - when the table lists rows of several separate payments; null when the
+  table covers one payment or has no such column. Not the PRO / invoice column.
 - tableKind: "payment_detail" if the rows record payments made; "statement_or_open_items" if the
   rows list amounts owed or open items and record no payment (for example the paid column is empty);
   "other" for anything else (addresses, bank details, layout).

@@ -170,6 +170,105 @@ def classify(extractions: list[dict], subject: str | None = None) -> dict | None
     }
 
 
+def table_role_enabled() -> bool:
+    return os.environ.get("INTAKE_DECISION_TABLE_ROLE", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def decide_tables(extractions: list[dict], *, subject: str | None, email_excerpt: str | None, stated_total) -> list[dict]:
+    """For each sheet the ACH Extraction Expert read as a statement (it judged the table alone), ask
+    Decision-1 - with the email's context - whether it lists the invoices being paid, and which column
+    holds the amount paid. One call per sheet. Returns audit records; [] when the setting is off, the
+    deployment is not configured, or there is nothing to ask. Never raises."""
+    deployment, endpoint = _settings()
+    if not (table_role_enabled() and deployment and endpoint):
+        return []
+    cfg = config()["tableRole"]
+    records = []
+    for item in extractions:
+        normalized = item.get("normalized") or {}
+        by_sheet: dict = {}
+        for column in normalized.get("amountColumns") or []:
+            by_sheet.setdefault(column.get("worksheet"), []).append(column)
+        views = {view.get("worksheet"): view for view in normalized.get("statementTables") or []}
+        name = item.get("name") or item["candidateId"]
+        for sheet, columns in by_sheet.items():
+            view = views.get(sheet) or {}
+            state = {
+                "subject": subject,
+                "emailExcerpt": (email_excerpt or "")[: cfg["maxExcerptChars"]],
+                "statedPaymentTotal": stated_total,
+                "table": {"source": name, "worksheet": sheet, "header": view.get("header"), "rows": view.get("rows"),
+                          "rowCount": view.get("rowCount")},
+            }
+            options = {
+                f"column_{column['column']}": f"\"{column.get('header') or 'unnamed column'}\" "
+                f"(e.g. {', '.join(str(line.get('amountPaid')) for line in (column.get('lines') or [])[:3])})"
+                for column in columns
+            }
+            options["none"] = cfg["noColumn"]
+            questions = {
+                "table_role": {"type": "choice", "criteria": cfg["criteria"],
+                               "instructions": cfg["instructions"].format(statedTotal=stated_total, name=name)},
+                "paid_column": {"type": "choice", "criteria": options, "instructions": cfg["columnInstructions"].format(name=name)},
+            }
+            record = {"candidateId": item["candidateId"], "worksheet": sheet}
+            try:
+                response = call({"state": state, "questions": questions})
+            except Exception as exc:  # fail-safe: never blocks a run
+                logger.warning("table decision failed error=%s detail=%s", type(exc).__name__, str(exc)[:300])
+                records.append({**record, "status": "failed", "error": type(exc).__name__})
+                continue
+            usage.record_decision_response(response, deployment)
+            answers = response.get("answers") or {}
+            role, role_probability = _choice(answers.get("table_role"))
+            column, column_probability = _choice(answers.get("paid_column"))
+            records.append({**record, "status": "completed", "model": response.get("model"), "role": role,
+                            "roleProbability": role_probability, "column": column, "columnProbability": column_probability})
+    return records
+
+
+def apply_table_roles(extractions: list[dict], records: list[dict], stated_total) -> list[dict]:
+    """Use a sheet as payment detail when Decision-1 is confident it lists the invoices this payment pays
+    (meaning - its strength). The column (structure) is the one Decision-1 names if it is confident and
+    that column adds up exactly to the stated payment; otherwise the single column that does. Nothing
+    changes without both. Records are updated with applied / reason."""
+    threshold = config()["minProbability"]
+    stated = _amount(stated_total)
+    target = abs(stated) if stated is not None else None
+    by_id = {item["candidateId"]: item for item in extractions}
+    for record in records:
+        record["applied"] = False
+        if record.get("status") != "completed":
+            continue
+        if record.get("role") != "payment_detail" or (record.get("roleProbability") or 0) < threshold:
+            record["reason"] = "not_payment_detail"
+            continue
+        normalized = by_id[record["candidateId"]]["normalized"]
+        columns = [c for c in normalized.get("amountColumns") or [] if c.get("worksheet") == record.get("worksheet")]
+
+        def reconciles(column):
+            lines = column.get("lines") or []
+            return bool(lines) and target is not None and sum((_amount(l.get("amountPaid")) or Decimal("0")) for l in lines) == target
+
+        named = None
+        if str(record.get("column") or "").startswith("column_") and (record.get("columnProbability") or 0) >= threshold:
+            named = next((c for c in columns if c.get("column") == int(record["column"].split("_", 1)[1])), None)
+        if named is not None and reconciles(named):
+            chosen, how = named, "column_named_by_decision1"
+        else:
+            # Columns with identical values (a sub-total equal to the total) are one reading.
+            matching = {tuple((str(l.get("proInvoiceNumber")), _amount(l.get("amountPaid"))) for l in c["lines"]): c
+                        for c in columns if reconciles(c)}
+            chosen, how = (next(iter(matching.values())), "column_by_total") if len(matching) == 1 else (None, None)
+        if chosen is None:
+            record["reason"] = "no_column_reconciles"
+            continue
+        normalized["paymentLines"] = list(normalized.get("paymentLines") or []) + chosen["lines"]
+        normalized.setdefault("warnings", []).append("table_role_decided_by_decision1")
+        record.update(applied=True, reason=how, header=chosen.get("header"))
+    return records
+
+
 def apply(extractions: list[dict], result: dict | None) -> dict:
     """Apply confident answers to the extracted lines (in place) and return the audit record.
 

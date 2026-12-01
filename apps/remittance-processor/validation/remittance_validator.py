@@ -19,9 +19,36 @@ def normalize_pro(value, rules: dict | None = None) -> tuple[str | None, str | N
     rules = rules or pro_rules.rules()
     suffix, pattern = pro_rules.patterns(rules["minDigits"], rules["maxDigits"], tuple(rules["stripSuffixes"]))
     normalized = suffix.sub("", raw) if suffix else raw
+    # A payer's reference appended after a configured separator ("PRO__reference"): keep the PRO, but only
+    # when what precedes the separator is itself a valid PRO.
+    for separator in rules.get("referenceSeparators") or ():
+        head = normalized.split(separator, 1)[0]
+        if separator in normalized and pattern.fullmatch(head):
+            normalized = head
+            break
+    # Characters written inside a PRO ("123456-7" with a check digit): removed, again only when the result
+    # is a valid PRO - so "PRO-reference" forms, which would get too long, stay invalid.
+    removable = "".join(rules.get("removeCharacters") or ())
+    if removable and not pattern.fullmatch(normalized):
+        joined = normalized.translate({ord(character): None for character in removable})
+        if pattern.fullmatch(joined):
+            normalized = joined
     if not pattern.fullmatch(normalized):
         return None, raw, "invalid_pro_number"
     return normalized, raw, None
+
+
+def _pro_is_in_line_reference(lines: list[dict]) -> bool:
+    """On every line of a source (two or more), the PRO field fails the configured PRO format while the
+    line reference passes it: the reader swapped the identifiers. Consistency across all lines - not a
+    single match - is what makes the swap safe."""
+    if len(lines) < 2:
+        return False
+    return all(
+        line.get("proInvoiceNumber") and normalize_pro(line.get("proInvoiceNumber"))[2] == "invalid_pro_number"
+        and line.get("lineReference") and normalize_pro(line.get("lineReference"))[2] is None
+        for line in lines
+    )
 
 
 def _decimal(value) -> Decimal | None:
@@ -58,9 +85,25 @@ def _normalize_name(value) -> str:
     """
     text = str(value or "").lower().strip()
     text = _TRAILING_ACCOUNT_RE.sub("", text)
-    text = re.sub(r"[.,_]", " ", text)  # underscores so a mailbox ("AP_Riverside") folds like a name
+    # Any symbol - punctuation, underscores (a mailbox "AP_Riverside" folds like a name), (R)/TM marks or a
+    # character garbled in extraction - is a separator; "&" is kept as a word.
+    text = re.sub(r"[^0-9a-z&\s]", " ", text)
     text = _LEGAL_SUFFIX_RE.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_MIN_NAME_CHARS = 5
+
+
+def _same_company(short: str, long: str) -> bool:
+    """Normalized names: the same once spaces are ignored ("north wind" / "northwind"), the shorter is a
+    truncation of the longer ("fabrikam mining sale" / "fabrikam mining sales & services"), or it appears in
+    the longer as whole words ("packaging works" / "contoso packaging works")."""
+    short_compact, long_compact = short.replace(" ", ""), long.replace(" ", "")
+    if len(short_compact) < _MIN_NAME_CHARS:
+        return False
+    return (long_compact.startswith(short_compact)
+            or re.search(rf"(?:^| ){re.escape(short)}(?: |$)", long) is not None)
 
 
 def _source_priority(candidate: dict) -> int:
@@ -142,7 +185,9 @@ def _merge_metadata(candidate_results: list[dict], payee_aliases: list[str] = ()
             values = contested
         if field == "payerName":
             # Formatting variants of the same name ("Northwind" vs "Northwind, Inc.") are not a conflict.
-            distinct = {_normalize_name(value) for _, value in values}
+            # A bank form's truncation or a division named with/without its parent is the same company.
+            names = sorted({_normalize_name(value) for _, value in values}, key=len)
+            distinct = {name for name in names if not any(_same_company(name, other) for other in names if other != name and len(other) >= len(name))}
         elif field == "remittanceDate":
             # A document date supersedes the email-stated date, so a document/email mismatch is not a
             # conflict; compare only document sources when any exist (document-vs-document still flags).
@@ -280,6 +325,16 @@ _CODE_READ = {"deterministic_parser", "html_table+content_understanding", "text_
               "stacked_records+content_understanding"}
 
 
+def _iso_date(value) -> str | None:
+    """YYYY-MM-DD from an ISO date or timestamp, or None."""
+    from datetime import date
+
+    try:
+        return date.fromisoformat(str(value)[:10]).isoformat() if value else None
+    except ValueError:
+        return None
+
+
 def validate_and_merge(candidate_results: list[dict], **options) -> dict:
     """Validate and reconcile. When the sources don't reconcile, a source read in code whose lines alone -
     or one amount column of a sheet read as a statement - add up exactly to the stated payment is the
@@ -339,6 +394,7 @@ def _validate(
     sender_org: str | None = None,
     sender_mailbox: str | None = None,
     subject_date: str | None = None,
+    sent_date: str | None = None,
 ) -> dict:
     aliases = _payee_aliases(payee_aliases)
     ordered = sorted(candidate_results, key=lambda item: int(item.get("score", 0)), reverse=True)
@@ -347,6 +403,11 @@ def _validate(
     if not metadata.get("remittanceDate") and subject_date:
         metadata["remittanceDate"] = subject_date
         warnings.append("remittance_date_derived_from_subject")
+    # Nor the subject: the email's own sent date ("a payment ... was sent today"), noted - the payment may
+    # have gone out a few days before the email.
+    if not metadata.get("remittanceDate") and _iso_date(sent_date):
+        metadata["remittanceDate"] = _iso_date(sent_date)
+        warnings.append("remittance_date_from_email_sent_date")
 
     # Fall back to the sending organization (from the email domain) only when extraction returned
     # nothing, the payee's name, or just the sender's mailbox ("AP_Riverside") - never override a
@@ -414,7 +475,14 @@ def _validate(
         candidate_id = candidate.get("candidateId")
         if candidates_with_amounts and candidate_id not in candidates_with_amounts and candidate.get("paymentLines"):
             continue
-        for source_line in candidate.get("paymentLines") or []:
+        source_lines = candidate.get("paymentLines") or []
+        if _pro_is_in_line_reference(source_lines):
+            # The reader put the payer's own number in the PRO field and the PRO in the line reference -
+            # on every line, judged by the configured PRO format: swap them back, noted.
+            source_lines = [{**line, "proInvoiceNumber": line.get("lineReference"), "lineReference": line.get("proInvoiceNumber")}
+                            for line in source_lines]
+            warnings.append("pro_number_taken_from_line_reference")
+        for source_line in source_lines:
             line = dict(source_line)
             warnings.extend(str(warning) for warning in line.get("warnings", []))
             raw_pro = line.get("proInvoiceNumber")
@@ -442,9 +510,12 @@ def _validate(
             source = line.setdefault("source", {})
             source.setdefault("candidateId", candidate_id)
             source.setdefault("sourceType", candidate.get("sourceType"))
-            if pro_number and amount is not None:
-                key = _stable_line_key(pro_number, amount, line)
-                across = (pro_number, amount.quantize(Decimal("0.01")))
+            # Duplicates are matched on the identifier as written when it is not a valid PRO (a batch id,
+            # two PROs in one cell): the same line in two sources still counts once.
+            identifier = pro_number or raw_value
+            if identifier and amount is not None:
+                key = _stable_line_key(identifier, amount, line)
+                across = (identifier, amount.quantize(Decimal("0.01")))
                 other_source = next(
                     (index for index in seen_across.get(across, [])
                      if payment_lines[index]["source"].get("candidateId") != candidate_id and (candidate_id, index) not in claimed),
@@ -452,7 +523,7 @@ def _validate(
                 )
                 if key not in seen and other_source is not None:
                     claimed.add((candidate_id, other_source))
-                    duplicate_groups.append({"duplicateOfLineIndex": other_source, "proInvoiceNumber": pro_number,
+                    duplicate_groups.append({"duplicateOfLineIndex": other_source, "proInvoiceNumber": identifier,
                                              "amountPaid": float(amount), "duplicateCandidateId": candidate_id})
                     payment_lines[other_source]["source"].setdefault("duplicateCandidateIds", []).append(candidate_id)
                     continue
@@ -461,7 +532,7 @@ def _validate(
                     duplicate_groups.append(
                         {
                             "duplicateOfLineIndex": original_index,
-                            "proInvoiceNumber": pro_number,
+                            "proInvoiceNumber": identifier,
                             "amountPaid": float(amount),
                             "duplicateCandidateId": candidate_id,
                         }
@@ -474,7 +545,7 @@ def _validate(
                     # The same PRO with different amounts is a conflict - unless the lines belong to
                     # different payments (sub-tables with their own Totals): an invoice paid in parts.
                     group = (candidate_id, source["paymentGroup"]) if source.get("paymentGroup") else None
-                    priors = seen_by_pro.setdefault(pro_number, [])
+                    priors = seen_by_pro.setdefault(identifier, [])
                     differing = [prior_group for prior_amount, prior_group in priors if prior_amount != amount]
                     if differing:
                         if group is not None and all(g is not None and g != group for g in differing):
@@ -506,7 +577,13 @@ def _validate(
         if len(payment_lines) >= 2 and all(line.get("proInvoiceNumber") and line.get("amountPaid") is None for line in payment_lines):
             warnings.append("amounts_not_itemized")
     else:
-        warnings.append("payment_total_not_provided")
+        if len(payment_lines) == 1 and _decimal(payment_lines[0].get("amountPaid")) is not None:
+            # One line and no stated total: the line's amount is the payment's amount - a label for the
+            # output (named by payer, date and total), not a check. Reconciliation stays "not checked".
+            metadata["paymentTotal"] = payment_lines[0]["amountPaid"]
+            warnings.append("payment_total_from_single_line")
+        else:
+            warnings.append("payment_total_not_provided")
         if "column_mapping_unverified" in warnings:
             # The ACH Extraction Expert and the header rules disagree on a sheet's columns, the sheet
             # has no Total row, and the email states no total: nothing verifies the amounts.

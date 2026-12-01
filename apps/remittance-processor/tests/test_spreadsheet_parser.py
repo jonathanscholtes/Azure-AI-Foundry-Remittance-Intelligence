@@ -68,6 +68,24 @@ class SpreadsheetParserTests(unittest.TestCase):
         columns = {column["header"]: [line["amountPaid"] for line in column["lines"]] for column in result["amountColumns"]}
         self.assertEqual(columns, {"Units": ["3", "1"], "Invoice Charge": ["100.00", "50.25"]})  # dates are not amounts
 
+    def test_rows_of_several_payments_are_grouped_by_the_payment_column(self):
+        from unittest.mock import patch
+
+        from extraction import column_mapping
+
+        content = (b"Settlement,ACH Number,PRO Number,Amount Paid\n"
+                   b"09/15/2026,5001,001234567,10.00\n09/15/2026,5001,001234568,5.00\n09/15/2026,5002,001234569,20.00\n")
+        mapping = {"headerRow": 0, "identifierColumn": 2, "amountPaidColumn": 3, "paymentColumn": 1,
+                   "tableKind": "payment_detail", "source": "agent", "agent": "x", "rulesAgree": True}
+        with patch.object(column_mapping, "map_columns", return_value=mapping):
+            result = parse_csv(content, "remittance.csv")
+        self.assertEqual([(g["label"], g["amount"], g["lineCount"]) for g in result["paymentGroups"]],
+                         [("ACH Number 5001", 15.0, 2), ("ACH Number 5002", 20.0, 1)])
+        self.assertEqual(result["paymentLines"][2]["source"]["paymentGroup"], "5002")
+        # One payment only, or no payment column: no groups.
+        with patch.object(column_mapping, "map_columns", return_value={**mapping, "paymentColumn": None}):
+            self.assertEqual(parse_csv(content, "remittance.csv")["paymentGroups"], [])
+
     def test_a_repeated_header_row_is_not_a_payment_line(self):
         content = b"PRO Number,Amount Paid\n001234567,10.00\nPRO Number,\n001234568,5.00\nTotal,15.00\n"
         result = parse_csv(content, "remittance.csv")
@@ -97,6 +115,37 @@ class SpreadsheetParserTests(unittest.TestCase):
         result = parse_xlsx(buffer.getvalue(), "remittance.xlsx")
         self.assertIn("Sheet!B3:formula_unresolved", result["warnings"])
         self.assertIn("spreadsheet_error_cell", result["paymentLines"][1]["warnings"])
+
+    def test_a_stored_total_with_float_noise_is_the_total(self):
+        # The tool that wrote the sheet stored its own sum (10.1 + 20.2 = 30.299999999999997), not a formula:
+        # Excel shows 30.3, so it is the total row, not a line missing its PRO.
+        import io
+
+        from openpyxl import Workbook
+
+        from extraction.spreadsheet_parser import parse_xlsx
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["PRO Number", "Amount Paid"])
+        sheet.append(["001234567", 10.1])
+        sheet.append(["001234568", 20.2])
+        sheet.append([None, 30.3])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        # openpyxl writes 30.3; the payer's tool wrote the full double, as here.
+        import zipfile
+
+        source, noisy = zipfile.ZipFile(buffer), io.BytesIO()
+        with zipfile.ZipFile(noisy, "w") as target:
+            for item in source.infolist():
+                data = source.read(item.filename)
+                if item.filename == "xl/worksheets/sheet1.xml":
+                    data = data.replace(b"<v>30.3</v>", b"<v>30.299999999999997</v>")
+                target.writestr(item, data)
+        result = parse_xlsx(noisy.getvalue(), "remittance.xlsx")
+        self.assertEqual([line["proInvoiceNumber"] for line in result["paymentLines"]], ["001234567", "001234568"])
+        self.assertNotIn("spreadsheet_total_mismatch", result["warnings"])
 
     def test_workbook_reader_follows_the_file_signature_not_the_extension(self):
         from unittest.mock import patch

@@ -273,6 +273,17 @@ def _line_amount_candidates(line: dict) -> set[Decimal]:
     return values
 
 
+def _enclosing_row(markdown: str, start: int, end: int) -> str | None:
+    """The cell text of the HTML table row (<tr>...</tr>) around [start, end), or None."""
+    row_start = markdown.rfind("<tr", 0, start)
+    if row_start == -1 or markdown.rfind("</tr>", 0, start) > row_start:
+        return None
+    row_end = markdown.find("</tr>", end)
+    if row_end == -1 or -1 < markdown.find("<tr", end, row_end):
+        return None
+    return re.sub(r"<[^>]+>", " ", markdown[row_start:row_end])
+
+
 def ground_lines(lines: list[dict], markdown: str) -> int:
     """Mark each line ``source.grounded``; add ``line_not_grounded`` when its PRO/amount pair is not
     in the source. Returns the number of ungrounded lines. Lines without a PRO or amount are skipped
@@ -315,6 +326,13 @@ def ground_lines(lines: list[dict], markdown: str) -> int:
             if next_shape:
                 window = window[: next_shape.start()]
             if expected & (_amounts_in(same_line.replace(pro, " ")) | _amounts_in(window)):
+                grounded = True
+                break
+            # An HTML table row is one line item whichever column comes first (a PRO in the last
+            # column follows its amount) - unless it holds another identifier of the same shape
+            # (rows merged by the reader).
+            row = _enclosing_row(markdown, pos, end)
+            if row is not None and len(shape.findall(row)) <= 1 and expected & _amounts_in(row.replace(pro, " ")):
                 grounded = True
                 break
         line.setdefault("source", {})["grounded"] = grounded

@@ -552,6 +552,7 @@ def _merge(normalized: list[dict], intake: dict) -> dict:
         sender_org=_org_from_email(sender_email),
         sender_mailbox=sender_email.split("@", 1)[0] if sender_email and "@" in sender_email else None,
         subject_date=date_from_subject(message.get("subject"), message.get("sentDate")),
+        sent_date=message.get("sentDate"),
     )
 
 
@@ -573,7 +574,23 @@ def validate_reconcile(payload: dict, *, blob_service) -> dict:
             extractions, intake_decision.classify(extractions, subject=(intake.get("message") or {}).get("subject"))
         )
     )
+    # Decision-1 judges a sheet the ACH Extraction Expert read as a statement - with the email's context -
+    # and code requires the column it names to add up to the stated payment (INTAKE_DECISION_TABLE_ROLE).
+    # Off, not configured, unsure or not reconciling: nothing changes.
+    table_decisions = []
+    if not payload.get("skipClassification") and intake_decision.table_role_enabled():
+        stated = (_merge([item["normalized"] for item in extractions], intake).get("remittanceMetadata") or {}).get("paymentTotal")
+        email_excerpt = next((item.get("excerpt") for item in extractions
+                              if (item.get("normalized") or {}).get("sourceType") == "message_body"), None)
+        table_decisions = intake_decision.apply_table_roles(
+            extractions,
+            intake_decision.decide_tables(extractions, subject=(intake.get("message") or {}).get("subject"),
+                                          email_excerpt=email_excerpt, stated_total=stated),
+            stated,
+        )
     final_result = _merge([item["normalized"] for item in extractions], intake)
+    if table_decisions:
+        final_result["tableDecisions"] = table_decisions
     quality = final_result["quality"]
     if intake.get("parserWarningCount"):
         quality["warnings"].append("attachment_parse_warning")
@@ -716,6 +733,7 @@ def resolve_extraction(payload: dict, *, blob_service) -> dict:
         "details": details,
         "threadWarning": THREAD_WARNINGS.get(proposal.get("threadKind")) if confirmed or explained else None,
         "dropped": decision.get("dropped"),
+        "setAside": decision.get("setAside") or None,  # whole sources the expert set aside (audit)
         "outcome": proposal.get("outcome"),
         "threadKind": proposal.get("threadKind"),
         "explanation": str(proposal.get("explanation") or "")[:600],
@@ -727,6 +745,9 @@ def resolve_extraction(payload: dict, *, blob_service) -> dict:
              "evidence": str(line.get("evidence") or "")[:200]}
             for line in (proposal.get("lines") or [])[:50]
         ],
+        # The PROs it corrected (not as extraction read them), whatever their position: shown to the
+        # analyst as suggestions when the proposal as a whole was not applied.
+        "corrections": resolver.pro_corrections(proposal, extractions)[:50],
         "trace": [
             {"tool": step.get("tool"), "ok": step.get("ok"), "arguments": _trim_arguments(step.get("arguments"))}
             for step in trace[:20]
@@ -739,6 +760,10 @@ def resolve_extraction(payload: dict, *, blob_service) -> dict:
              "classification": final_result.get("sourceClassification") or {}},
             blob_service=blob_service,
         )
+    # The repeated-PRO policy, verified on the result that will stand (pure: resolver.confirmed_repeats).
+    if line_problem:
+        after = summary["validated"]["finalResult"] if decision["accepted"] else final_result
+        summary["repeatedPros"] = resolver.confirmed_repeats(proposal, after)
     summary["durationMs"] = _elapsed_ms(started)
     return summary
 

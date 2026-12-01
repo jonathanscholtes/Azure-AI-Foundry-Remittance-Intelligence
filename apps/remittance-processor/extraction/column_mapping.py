@@ -61,7 +61,7 @@ def _prompt_rows(rows: list[list]) -> list[dict]:
 def _valid(answer: dict, rows: list[list]) -> bool:
     width = max((len(row) for row in rows), default=0)
     header = answer.get("headerRow")
-    columns = [answer.get("identifierColumn"), answer.get("amountPaidColumn")]
+    columns = [answer.get("identifierColumn"), answer.get("amountPaidColumn"), answer.get("paymentColumn")]
     return (
         answer.get("tableKind") in TABLE_KINDS
         and (header is None or (isinstance(header, int) and 0 <= header < len(rows)))

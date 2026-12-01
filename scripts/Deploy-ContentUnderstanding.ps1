@@ -25,7 +25,6 @@ Assert-Command az
 $repoRoot = Resolve-RepoRoot
 if (-not $ResourceGroup) { $ResourceGroup = "rg-$ProjectName-$Environment" }
 if ($Subscription) { az account set --subscription $Subscription | Out-Null }
-if (-not $AnalyzerDefinitionPath) { $AnalyzerDefinitionPath = Join-Path $repoRoot "schemas/ach.remittance-analyzer-v1.json" }
 
 if (-not $Endpoint -or -not $CompletionDeploymentName -or -not $EmbeddingDeploymentName -or -not $AnalyzerId) {
     Write-Phase "Reading Content Understanding settings from infra outputs"
@@ -36,6 +35,11 @@ if (-not $Endpoint -or -not $CompletionDeploymentName -or -not $EmbeddingDeploym
     if (-not $AnalyzerId) { $AnalyzerId = Get-OutputValue $outputs 'contentUnderstandingAnalyzerId' }
 }
 if (-not $AnalyzerId) { $AnalyzerId = "ach.remittance.v1" }
+# The definition follows the analyzer id: ach.remittance.vN -> schemas/ach.remittance-analyzer-vN.json.
+if (-not $AnalyzerDefinitionPath) {
+    $version = if ($AnalyzerId -match '\.(v\d+)$') { $Matches[1] } else { 'v1' }
+    $AnalyzerDefinitionPath = Join-Path $repoRoot "schemas/ach.remittance-analyzer-$version.json"
+}
 if (-not $Endpoint -or -not $CompletionDeploymentName -or -not $EmbeddingDeploymentName) {
     throw "Content Understanding outputs are missing. Deploy infrastructure first."
 }
@@ -44,6 +48,10 @@ if (-not (Test-Path -LiteralPath $AnalyzerDefinitionPath)) {
 }
 
 $analyzerDefinition = Get-Content -LiteralPath $AnalyzerDefinitionPath -Raw | ConvertFrom-Json
+# The definition is deployed exactly as committed - the analyzer the golden set measured. The PRO format is
+# applied in code (PRO_* settings): a format in the PRO description made the analyzer drop PROs written with a
+# check digit or suffix instead of copying them.
+$proField = $analyzerDefinition.fieldSchema.fields.paymentLines.items.properties.proInvoiceNumber
 $accessToken = az account get-access-token `
     --resource "https://cognitiveservices.azure.com/" `
     --query accessToken `
@@ -151,6 +159,13 @@ if ($alreadyExists) {
     $state = "$($existing.status)"
     if ($state -and ($state -notin @('ready', 'succeeded'))) {
         throw "Analyzer '$AnalyzerId' exists but is in state '$state'. Wait for it to finish, or delete it (requires Content Understanding Owner) and re-run."
+    }
+    # Reuse is silent about definition changes (PUT cannot replace): say so when the PRO field differs.
+    $deployedPro = "$($existing.fieldSchema.fields.paymentLines.items.properties.proInvoiceNumber.description)"
+    if ($deployedPro -and $deployedPro -ne "$($proField.description)") {
+        Write-Warning ("Analyzer '$AnalyzerId' already exists with a different PRO field description; it was NOT updated. " +
+            "Deploy the definition under a new analyzer id (update CONTENT_UNDERSTANDING_ANALYZER_ID with it), or delete the " +
+            "analyzer (Content Understanding Owner) and re-run.")
     }
     Write-Host "[content-understanding] Analyzer '$AnalyzerId' is ready (reused) at $baseUri." -ForegroundColor Green
 }

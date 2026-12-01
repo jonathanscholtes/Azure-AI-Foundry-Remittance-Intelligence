@@ -21,6 +21,22 @@ class RemittanceValidatorTests(unittest.TestCase):
         self.assertEqual(normalize_pro("001234567Q", rules), (None, "001234567Q", "invalid_pro_number"))
         self.assertEqual(normalize_pro("123456", rules), (None, "123456", "invalid_pro_number"))
 
+    def test_payer_reference_after_a_configured_separator_is_stripped_only_from_a_valid_pro(self):
+        rules = pro_rules.rules({"PRO_MIN_DIGITS": "9", "PRO_MAX_DIGITS": "11", "PRO_REFERENCE_SEPARATORS": "_"})
+        self.assertEqual(normalize_pro("00900000101__512301", rules), ("00900000101", "00900000101__512301", None))
+        self.assertEqual(normalize_pro("00900000101_512301", rules), ("00900000101", "00900000101_512301", None))
+        self.assertEqual(normalize_pro("1234_00900000101", rules), (None, "1234_00900000101", "invalid_pro_number"))  # head is no PRO
+        self.assertEqual(normalize_pro("00900000101", rules), ("00900000101", "00900000101", None))
+        unset = pro_rules.rules({"PRO_MIN_DIGITS": "9", "PRO_MAX_DIGITS": "11"})
+        self.assertEqual(normalize_pro("00900000101__512301", unset)[2], "invalid_pro_number")  # off unless configured
+
+    def test_characters_inside_a_pro_are_removed_only_when_the_result_is_valid(self):
+        rules = pro_rules.rules({"PRO_MIN_DIGITS": "7", "PRO_MAX_DIGITS": "11", "PRO_REMOVE_CHARACTERS": "-"})
+        self.assertEqual(normalize_pro("123456-7", rules), ("1234567", "123456-7", None))  # check digit written apart
+        self.assertEqual(normalize_pro("00900000101-1234567", rules)[2], "invalid_pro_number")  # PRO-reference: too long
+        self.assertEqual(normalize_pro("123456-7", pro_rules.rules({"PRO_MIN_DIGITS": "7", "PRO_MAX_DIGITS": "11"}))[2],
+                         "invalid_pro_number")  # off unless configured
+
     def test_unset_pro_settings_are_neutral(self):
         for env in ({}, {"PRO_MIN_DIGITS": "", "PRO_MAX_DIGITS": "abc", "PRO_STRIP_SUFFIXES": " , "}):
             rules = pro_rules.rules(env)
@@ -107,6 +123,37 @@ class RemittanceValidatorTests(unittest.TestCase):
             {"column": 6, "header": "Other", "lines": [{"proInvoiceNumber": f"00999999{i}", "amountPaid": a} for i, a in enumerate((75.0, 100.0))]})
         self.assertNotIn("paymentDetailProof", validate_and_merge(two_readings)["quality"])
 
+    def test_pro_swapped_into_the_line_reference_is_recovered_only_when_every_line_agrees(self):
+        def source(lines):
+            return [{"candidateId": "doc-001", "sourceType": "attachment", "score": 90, "remittanceMetadata": {"paymentTotal": 30.0},
+                     "paymentLines": [{"proInvoiceNumber": p, "amountPaid": a, "lineReference": r} for p, a, r in lines]}]
+
+        swapped = [("512301", 10.0, "00900000101"), ("512302", 20.0, "00900000102")]  # payer voucher numbers in the PRO field
+        with patch.dict(os.environ, {"PRO_MIN_DIGITS": "9", "PRO_MAX_DIGITS": "11"}):
+            result = validate_and_merge(source(swapped), tolerance=Decimal("0.01"))
+            self.assertEqual([l["proInvoiceNumber"] for l in result["paymentLines"]], ["00900000101", "00900000102"])
+            self.assertEqual(result["paymentLines"][0]["lineReference"], "512301")  # kept, not lost
+            self.assertIn("pro_number_taken_from_line_reference", result["quality"]["notes"])
+            self.assertNotIn("invalid_pro_number", result["quality"]["warnings"])
+            # One line breaks the pattern: nothing is swapped.
+            mixed = validate_and_merge(source(swapped[:1] + [("00900000102", 20.0, "512302")]), tolerance=Decimal("0.01"))
+            self.assertNotIn("pro_number_taken_from_line_reference", mixed["quality"]["warnings"])
+        # Neutral PRO rules (6-12 digits): the six-digit numbers are valid PROs, so nothing changes.
+        with patch.dict(os.environ, {"PRO_MIN_DIGITS": "", "PRO_MAX_DIGITS": ""}):
+            neutral = validate_and_merge(source(swapped), tolerance=Decimal("0.01"))
+            self.assertEqual(neutral["paymentLines"][0]["proInvoiceNumber"], "512301")
+
+    def test_the_same_line_with_a_non_pro_identifier_in_two_sources_counts_once(self):
+        lines = [{"proInvoiceNumber": "ZP20260101", "amountPaid": 40.0}, {"proInvoiceNumber": "001234567", "amountPaid": 10.0}]
+        pdf = {"candidateId": "doc-001", "sourceType": "attachment", "score": 100, "remittanceMetadata": {"paymentTotal": 50.0},
+               "paymentLines": [dict(line) for line in lines]}
+        body = {"candidateId": "message-body", "sourceType": "message_body", "score": 40, "remittanceMetadata": {},
+                "paymentLines": [dict(line) for line in lines]}
+        result = validate_and_merge([pdf, body], tolerance=Decimal("0.01"))
+        self.assertEqual(len(result["paymentLines"]), 2)  # the batch id line is not doubled
+        self.assertTrue(result["quality"]["isReconciled"])
+        self.assertIn("invalid_pro_number", result["quality"]["reviewReasons"])  # still a review: not a PRO
+
     def test_the_same_payment_in_two_sources_counts_once_even_when_only_one_has_dates(self):
         pdf = {"candidateId": "doc-001", "sourceType": "attachment", "score": 100, "strategy": "content_understanding",
                "remittanceMetadata": {"paymentTotal": 30.00},
@@ -136,6 +183,19 @@ class RemittanceValidatorTests(unittest.TestCase):
         partial = {**source, "paymentLines": [{"proInvoiceNumber": "001234567", "amountPaid": 100.0},
                                               {"proInvoiceNumber": "001234568", "amountPaid": None}]}
         self.assertNotIn("amounts_not_itemized", validate_and_merge([partial])["quality"]["warnings"])
+
+    def test_truncated_or_parent_prefixed_payer_names_are_the_same_company(self):
+        def payers(*names):
+            return [{"candidateId": f"s{i}", "sourceType": "attachment" if i else "message_body", "score": 50,
+                     "remittanceMetadata": {"payerName": name, "paymentTotal": 10.0},
+                     "paymentLines": [{"proInvoiceNumber": "001234567", "amountPaid": 10.0}]} for i, name in enumerate(names)]
+        for pair in (("Fabrikam Mining Sales & Services Ltd.", "FABRIKAM MINING SALE"),  # bank form truncation
+                     ("Contoso Packaging Works", "Packaging Works"),
+                     ("Northwind Freight Partners", "NORTHWIND� FREIGHT PARTNERS"),           # (R) mark garbled in extraction
+                     ("North Wind Traders", "NORTHWIND TRADERS, INC.")):                                     # division with/without parent
+            self.assertNotIn("conflicting_payerName", validate_and_merge(payers(*pair))["quality"]["warnings"], pair)
+        for pair in (("Acme Transport", "Globex Logistics"), ("Acme Transport", "Acme")):  # different, or too short to tell
+            self.assertIn("conflicting_payerName", validate_and_merge(payers(*pair))["quality"]["warnings"], pair)
 
     def test_a_logo_attachment_never_contests_the_payer(self):
         body = {"candidateId": "message-body", "sourceType": "message_body", "score": 40,
@@ -225,6 +285,31 @@ class RemittanceValidatorTests(unittest.TestCase):
         self.assertIn("remittance_date_derived_from_subject", result["quality"]["notes"])
         dated = {**candidate, "remittanceMetadata": {**candidate["remittanceMetadata"], "remittanceDate": "2026-10-05"}}
         self.assertEqual(validate_and_merge([dated], subject_date="2026-10-02")["remittanceMetadata"]["remittanceDate"], "2026-10-05")
+
+    def test_the_sent_date_is_the_last_resort_for_the_date(self):
+        candidate = {"candidateId": "one", "sourceType": "attachment", "remittanceMetadata": {"payerName": "Acme", "paymentTotal": 10},
+                     "paymentLines": [{"proInvoiceNumber": "001234567", "amountPaid": 10}]}
+        result = validate_and_merge([candidate], sent_date="2026-10-06T14:02:00+00:00")
+        self.assertEqual(result["remittanceMetadata"]["remittanceDate"], "2026-10-06")
+        self.assertIn("remittance_date_from_email_sent_date", result["quality"]["notes"])
+        self.assertNotIn("missing_remittance_date", result["quality"]["warnings"])
+        # The subject's date comes first; an unreadable sent date leaves the date missing.
+        self.assertEqual(validate_and_merge([candidate], subject_date="2026-10-02", sent_date="2026-10-06")
+                         ["remittanceMetadata"]["remittanceDate"], "2026-10-02")
+        self.assertIn("missing_remittance_date", validate_and_merge([candidate], sent_date="Tue, 6 Oct")["quality"]["warnings"])
+
+    def test_one_line_without_a_stated_total_names_the_total_but_checks_nothing(self):
+        line = {"proInvoiceNumber": "001234567", "amountPaid": "210.40"}
+        candidate = {"candidateId": "one", "sourceType": "message_body", "remittanceMetadata": {"payerName": "Acme"}, "paymentLines": [line]}
+        result = validate_and_merge([candidate])
+        self.assertEqual(result["remittanceMetadata"]["paymentTotal"], 210.40)
+        self.assertIn("payment_total_from_single_line", result["quality"]["notes"])
+        self.assertIsNone(result["quality"]["isReconciled"])  # not a check
+        self.assertFalse(result["quality"]["requiresReview"])
+        # Two lines: their sum checks nothing either, and is not offered as the total.
+        two = {**candidate, "paymentLines": [line, {**line, "proInvoiceNumber": "001234568"}]}
+        self.assertIsNone(validate_and_merge([two])["remittanceMetadata"]["paymentTotal"])
+        self.assertIn("payment_total_not_provided", validate_and_merge([two])["quality"]["warnings"])
 
     def test_same_pro_in_separate_payments_is_a_note_not_a_conflict(self):
         def line(amount, group):

@@ -33,6 +33,65 @@ def _answers(roles, thread="dispute_or_inquiry", probability=0.9):
     return {"model": "microsoft-decision-1", "answers": answers}
 
 
+def _statement_sheet():
+    """A sheet the ACH Extraction Expert read as a statement: two numeric columns offered as candidates."""
+    lines = lambda column, amounts: [{"proInvoiceNumber": f"00123456{i}", "amountPaid": a, "source": {"column": column}}  # noqa: E731
+                                     for i, a in enumerate(amounts)]
+    return {"candidateId": "doc-002", "name": "summary.xlsx", "strategy": "deterministic_parser",
+            "normalized": {"sourceType": "attachment", "paymentLines": [], "warnings": ["spreadsheet_no_paid_amounts"],
+                           "amountColumns": [{"column": 2, "header": "Units", "worksheet": "Sheet1", "lines": lines(2, ["3", "1"])},
+                                             {"column": 5, "header": "Invoice Charge", "worksheet": "Sheet1",
+                                              "lines": lines(5, ["100.00", "50.25"])}],
+                           "statementTables": [{"worksheet": "Sheet1", "header": ["Invoice", "Units", "Invoice Charge", "Due Date"],
+                                                "rows": [["001234560", "3", "100.00", "2026-10-01"]], "rowCount": 2}]}}
+
+
+def _table_answer(role="payment_detail", column="column_5", probability=0.9):
+    return {"model": "microsoft-decision-1", "answers": {
+        "table_role": {"type": "choice", "choice": role, "probabilities": {role: probability}},
+        "paid_column": {"type": "choice", "choice": column, "probabilities": {column: probability}}}}
+
+
+class TableRoleTests(unittest.TestCase):
+    def _decide(self, answer, stated=150.25, enabled="on"):
+        sheet = _statement_sheet()
+        asked = []
+        env = {**ENV, "INTAKE_DECISION_TABLE_ROLE": enabled}
+        with patch.dict(os.environ, env), patch.object(intake_decision, "call", lambda body: asked.append(body) or answer):
+            records = intake_decision.decide_tables([sheet], subject="Payment", email_excerpt="ACH of $150.25 processed today",
+                                                    stated_total=stated)
+            records = intake_decision.apply_table_roles([sheet], records, stated)
+        return sheet, records, asked
+
+    def test_decision1_names_the_paid_column_and_code_checks_it(self):
+        sheet, records, asked = self._decide(_table_answer())
+        self.assertEqual(asked[0]["state"]["statedPaymentTotal"], 150.25)  # it judges with the email's context
+        self.assertIn("column_5", asked[0]["questions"]["paid_column"]["criteria"])  # options are the table's own columns
+        self.assertTrue(records[0]["applied"])
+        self.assertEqual(records[0]["reason"], "column_named_by_decision1")
+        self.assertEqual([line["amountPaid"] for line in sheet["normalized"]["paymentLines"]], ["100.00", "50.25"])
+        self.assertIn("table_role_decided_by_decision1", sheet["normalized"]["warnings"])
+
+    def test_role_from_decision1_column_from_arithmetic_when_its_pick_is_unsure_or_wrong(self):
+        for answer in (_table_answer(column="none"), _table_answer(column="column_2"),
+                       {"answers": {**_table_answer()["answers"], "paid_column": {"choice": "column_5", "probabilities": {"column_5": 0.5}}}}):
+            sheet, records, _ = self._decide(answer)
+            self.assertEqual((records[0]["applied"], records[0]["reason"], records[0]["header"]), (True, "column_by_total", "Invoice Charge"))
+
+    def test_nothing_changes_unless_confident_and_reconciling(self):
+        for answer, stated, reason in ((_table_answer(role="amounts_owed"), 150.25, "not_payment_detail"),
+                                       (_table_answer(probability=0.6), 150.25, "not_payment_detail"),
+                                       (_table_answer(), 150.00, "no_column_reconciles")):
+            sheet, records, _ = self._decide(answer, stated=stated)
+            self.assertFalse(records[0]["applied"])
+            self.assertEqual(records[0]["reason"], reason)
+            self.assertEqual(sheet["normalized"]["paymentLines"], [])
+
+    def test_off_by_default(self):
+        sheet, records, asked = self._decide(_table_answer(), enabled="")
+        self.assertEqual((records, asked), ([], []))
+
+
 class IntakeDecisionTests(unittest.TestCase):
     def test_single_cu_source_never_calls_decision(self):
         calls = []

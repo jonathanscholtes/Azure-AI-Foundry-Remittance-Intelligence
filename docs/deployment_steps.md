@@ -90,6 +90,8 @@ RECEIVING_ORG_ALIASES=Contoso Freight,Contoso Freight Lines,CONTOSO
 PRO_MIN_DIGITS=9
 PRO_MAX_DIGITS=10
 PRO_STRIP_SUFFIXES=XY,X
+PRO_REFERENCE_SEPARATORS=__
+PRO_REMOVE_CHARACTERS=-
 PRO_SUFFIX_EXAMPLES=-X1,XY1
 PRO_CREDIT_MEMO_SUFFIX=-CR1
 ```
@@ -99,12 +101,15 @@ PRO_CREDIT_MEMO_SUFFIX=-CR1
 | `RECEIVING_ORG_ALIASES` | empty | Comma-separated names of the organization that *receives* the payments (the payee) | The payee is never recorded as the payer |
 | `PRO_MIN_DIGITS`, `PRO_MAX_DIGITS` | `6`, `12` | Length of a valid PRO in digits, after suffixes are removed. Leading zeros count and are kept | Lines outside the range are flagged *PRO not in standard format* |
 | `PRO_STRIP_SUFFIXES` | none | Comma-separated trailing suffixes removed before validating, matched case-insensitively at the end, longest first. `001234567X` → `001234567` | The CSV carries the base PRO |
+| `PRO_REFERENCE_SEPARATORS` | none | Comma-separated separators after which the rest of an identifier is the payer's own reference. Stripped only when the part before it is a valid PRO. `001234567__123456` → `001234567` | The CSV carries the base PRO |
+| `PRO_REMOVE_CHARACTERS` | none | Comma-separated characters written inside a PRO, removed before validating only when the result is a valid PRO. `123456-7` → `1234567` | The CSV carries the PRO without them |
 | `PRO_SUFFIX_EXAMPLES` | none | Comma-separated suffixes payers write on PROs that are *not* stripped, so the analyst knows what to look for | Quoted in the review guidance for non-standard PROs |
 | `PRO_CREDIT_MEMO_SUFFIX` | `-CR1` (generic example) | The suffix your organization uses on credit or debit-memo PROs | Used in the ACH Assurance Expert's instructions |
+| `REPEATED_PRO_COMPLETES` | empty (off) | `true`: a PRO the payer lists on several lines with different amounts (paid in parts, a charge and its correction) is accepted | Such a run completes when the ACH Resolution Expert confirms the lines as written, they are all in one source, and the total reconciles to the cent. Off: the run goes to review |
 
 How the settings are applied:
 
-- `deploy.ps1` loads `.env`. The infrastructure phase writes `RECEIVING_ORG_ALIASES` and `PRO_MIN_DIGITS` … `PRO_SUFFIX_EXAMPLES` to the Function app settings and prints the PRO rules it applied; the agents phase uses `PRO_CREDIT_MEMO_SUFFIX`. The phase scripts also load `.env` when run on their own.
+- `deploy.ps1` loads `.env`. The infrastructure phase writes `RECEIVING_ORG_ALIASES`, `PRO_MIN_DIGITS` … `PRO_SUFFIX_EXAMPLES` and `REPEATED_PRO_COMPLETES` to the Function app settings and prints the PRO rules it applied; the agents phase uses `PRO_CREDIT_MEMO_SUFFIX`. The phase scripts also load `.env` when run on their own.
 - They are app settings, so publishing new code never resets them. Running the infrastructure phase **without** `.env` does: it sets them empty (neutral rules) and prints a warning.
 - After a change, run the infrastructure phase (`./scripts/Deploy-Infrastructure.ps1 -Environment <env> -Location <region>`, with the same `-Private` / `-PrivateUi` switches you deployed with) and, for `PRO_CREDIT_MEMO_SUFFIX`, the agents phase (`./scripts/Deploy-FoundryAgents.ps1 -Environment <env>`).
 - A parameter passed to `deploy.ps1`, or a real environment variable, wins over the value in `.env`.

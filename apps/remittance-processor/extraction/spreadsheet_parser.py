@@ -28,6 +28,13 @@ _NON_INVOICE_HEADER = re.compile(
 )
 
 
+def _excel_number(value: Any) -> Any:
+    """A number as Excel shows and calculates it - 15 significant digits. A sum stored by the tool that
+    wrote the sheet (30.299999999999997), or a formula's cached value (0.30000000000000004), is the
+    amount the reader sees (30.3, 0.3)."""
+    return float(f"{value:.15g}") if isinstance(value, float) else value
+
+
 def _text(value: Any) -> str:
     if value is None:
         return ""
@@ -113,6 +120,10 @@ def _normalize_rows(
 
     mapping = resolve_columns(rows)
     header_row, invoice_column, amount_column = mapping["headerRow"], mapping["identifierColumn"], mapping["amountPaidColumn"]
+    # The column holding each row's payment reference when one table covers several payments (agent only).
+    payment_column = mapping.get("paymentColumn")
+    if not isinstance(payment_column, int) or isinstance(payment_column, bool) or payment_column in (invoice_column, amount_column):
+        payment_column = None
     warnings: list[str] = []
     if mapping["source"] == "agent":
         # The ACH Extraction Expert maps any header wording (or no header); the row checks below still apply.
@@ -120,7 +131,8 @@ def _normalize_rows(
             kind = "spreadsheet_no_paid_amounts" if mapping["tableKind"] == "statement_or_open_items" else "spreadsheet_not_payment_detail"
             columns = (_amount_columns(rows, header_row, invoice_column, worksheet, filename, identifier_formats or {})
                        if invoice_column is not None else [])
-            return {"paymentLines": [], "warnings": [kind], "columnMapping": mapping, "amountColumns": columns}
+            return {"paymentLines": [], "warnings": [kind], "columnMapping": mapping, "amountColumns": columns,
+                    "statementTables": [_table_view(rows, header_row, worksheet)] if columns else []}
         if header_row is None:
             header_row = -1
         if mapping["rulesAgree"] is False:
@@ -200,6 +212,8 @@ def _normalize_rows(
         }
         if line_warnings:
             line["warnings"] = line_warnings
+        if payment_column is not None and payment_column < len(row) and _text(row[payment_column]):
+            line["source"]["paymentGroup"] = _text(row[payment_column])
         lines.append(line)
 
     # One Total row in the paid column is the sheet's own proof of its amounts. With subtotals (several
@@ -217,7 +231,38 @@ def _normalize_rows(
         warnings.append("column_mapping_unverified")
 
     return {"paymentLines": lines, "warnings": warnings, "columnMapping": mapping, "totalVerified": verified,
+            "paymentGroups": _payment_groups(lines, rows[header_row][payment_column]
+                                             if payment_column is not None and 0 <= header_row < len(rows) and payment_column < len(rows[header_row]) else None),
             "contextText": _context_text(rows, {line["source"]["row"] - 1 for line in lines}, header_row, total_rows)}
+
+
+def _payment_groups(lines: list[dict], label) -> list[dict]:
+    """One entry per payment when the table's rows belong to several (the ACH Extraction Expert named the
+    column holding each row's payment reference): its reference, total and line count. Fewer than two
+    payments: none - the table is one payment."""
+    groups: dict[str, dict] = {}
+    for line in lines:
+        reference = (line.get("source") or {}).get("paymentGroup")
+        if not reference:
+            return []  # a row without a payment reference: the grouping is not reliable
+        group = groups.setdefault(reference, {"label": f"{_text(label) or 'Payment'} {reference}", "amount": Decimal("0"), "lineCount": 0})
+        group["amount"] += Decimal(line["amountPaid"]) if line.get("amountPaid") is not None else Decimal("0")
+        group["lineCount"] += 1
+    if len(groups) < 2:
+        return []
+    return [{**group, "amount": float(group["amount"])} for group in groups.values()]
+
+
+_VIEW_ROWS = 8
+
+
+def _table_view(rows, header_row, worksheet) -> dict:
+    """What the table looks like - header and first rows as text - for a classifier to judge with the
+    email's context (classification/intake_decision.decide_tables)."""
+    start = (header_row if header_row is not None else -1) + 1
+    header = [_context_cell(cell) for cell in rows[header_row]] if header_row is not None and 0 <= header_row < len(rows) else []
+    body = [[_context_cell(cell) for cell in row] for row in rows[max(start, 0):] if any(_context_cell(cell) for cell in row)]
+    return {"worksheet": worksheet, "header": header, "rows": body[:_VIEW_ROWS], "rowCount": len(body)}
 
 
 def _amount_columns(rows, header_row, id_col, worksheet, filename, formats) -> list[dict]:
@@ -301,6 +346,8 @@ def parse_xlsx(content: bytes, filename: str) -> dict:
     mappings = []
     contexts: list[tuple[str, str]] = []
     amount_columns: list[dict] = []
+    statement_tables: list[dict] = []
+    payment_groups: list[dict] = []
     for worksheet in workbook.worksheets:
         values_sheet = cached[worksheet.title]
         rows = []
@@ -312,8 +359,6 @@ def parse_xlsx(content: bytes, filename: str) -> dict:
                 value = cell.value
                 if isinstance(value, str) and value.startswith("="):
                     value = values_sheet[cell.coordinate].value
-                    if isinstance(value, float):
-                        value = float(f"{value:.15g}")  # Excel's 15-digit precision: =SUM's 0.30000000000000004 is 0.3
                     if value is None:
                         errors.add((row_index, column_index))
                         warnings.append(f"{worksheet.title}!{cell.coordinate}:formula_unresolved")
@@ -321,7 +366,7 @@ def parse_xlsx(content: bytes, filename: str) -> dict:
                     errors.add((row_index, column_index))
                     warnings.append(f"{worksheet.title}!{cell.coordinate}:spreadsheet_error")
                 formats[(row_index, column_index)] = cell.number_format
-                values.append(value)
+                values.append(_excel_number(value))
             rows.append(values)
         parsed = _normalize_rows(
             rows,
@@ -336,10 +381,13 @@ def parse_xlsx(content: bytes, filename: str) -> dict:
             mappings.append({"worksheet": worksheet.title, **parsed["columnMapping"]})
         contexts.append((worksheet.title, parsed.get("contextText") or ""))
         amount_columns.extend(parsed.get("amountColumns") or [])
+        statement_tables.extend(parsed.get("statementTables") or [])
+        payment_groups.extend(parsed.get("paymentGroups") or [])
     workbook.close()
     cached.close()
     return {"paymentLines": all_lines, "warnings": warnings, "columnMappings": mappings, "contextText": _join_contexts(contexts),
-            "amountColumns": amount_columns}
+            "amountColumns": amount_columns, "statementTables": statement_tables,
+            "paymentGroups": payment_groups}
 
 
 def _join_contexts(contexts: list[tuple[str, str]]) -> str:
@@ -361,6 +409,8 @@ def parse_xls(content: bytes, filename: str) -> dict:
     mappings = []
     contexts: list[tuple[str, str]] = []
     amount_columns: list[dict] = []
+    statement_tables: list[dict] = []
+    payment_groups: list[dict] = []
     for worksheet in workbook.sheets():
         rows = []
         formats = {}
@@ -383,7 +433,7 @@ def parse_xls(content: bytes, filename: str) -> dict:
                         value = xlrd.xldate_as_datetime(value, workbook.datemode)
                     except (ValueError, OverflowError, xlrd.xldate.XLDateError):
                         pass
-                values.append(value)
+                values.append(_excel_number(value))
             rows.append(values)
         parsed = _normalize_rows(
             rows,
@@ -398,8 +448,11 @@ def parse_xls(content: bytes, filename: str) -> dict:
             mappings.append({"worksheet": worksheet.name, **parsed["columnMapping"]})
         contexts.append((worksheet.name, parsed.get("contextText") or ""))
         amount_columns.extend(parsed.get("amountColumns") or [])
+        statement_tables.extend(parsed.get("statementTables") or [])
+        payment_groups.extend(parsed.get("paymentGroups") or [])
     return {"paymentLines": all_lines, "warnings": warnings, "columnMappings": mappings, "contextText": _join_contexts(contexts),
-            "amountColumns": amount_columns}
+            "amountColumns": amount_columns, "statementTables": statement_tables,
+            "paymentGroups": payment_groups}
 
 
 _ZIP_SIGNATURE = b"PK\x03\x04"  # .xlsx (Office Open XML)

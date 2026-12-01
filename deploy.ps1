@@ -107,7 +107,7 @@ Write-Host @"
   Networking:  $(if ($Private) { "private (landing zone)" } else { "public" })
   Function:    $FunctionPlanSku (max $MaxConcurrentActivities concurrent activities)
   Payee names: $(if ($env:RECEIVING_ORG_ALIASES) { "set (.env)" } else { "not set" })
-  PRO rules:   $(if ($env:PRO_MIN_DIGITS -or $env:PRO_MAX_DIGITS -or $env:PRO_STRIP_SUFFIXES) { "set (.env)" } else { "not set - neutral (6-12 digits, no suffixes)" })
+  PRO rules:   $(if ($env:PRO_MIN_DIGITS -or $env:PRO_MAX_DIGITS -or $env:PRO_STRIP_SUFFIXES -or $env:PRO_REFERENCE_SEPARATORS) { "set (.env)" } else { "not set - neutral (6-12 digits, no suffixes)" })
 
 
 "@ -ForegroundColor Cyan

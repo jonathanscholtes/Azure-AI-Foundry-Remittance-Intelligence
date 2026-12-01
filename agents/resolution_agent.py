@@ -1,7 +1,8 @@
 """ACH Resolution Expert - reasons over the evidence when a run fails verification (Validate & Reconcile).
 
 Runs only on the hard minority: lines not grounded in their source, a total that does not reconcile,
-no lines found, a column mapping nothing confirms - or the run's details (payer, date, payment
+no lines found, a column mapping nothing confirms, an identifier that fails the PRO format, a PRO
+listed with different amounts (when the repeated-PRO policy is on) - or the run's details (payer, date, payment
 reference) missing or disputed between sources. It sees every source (role, excerpt, extracted
 lines and details, warnings) and the email header, and can call tools that are the Function's own
 code: read a source's full text, read its tables with the deterministic table readers, and check a
@@ -73,7 +74,7 @@ OUTPUT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     # Strict structured output: every property must be listed here, or every call fails (BadRequestError).
-    "required": ["outcome", "lines", "threadKind", "details", "explanation", "confidence"],
+    "required": ["outcome", "lines", "threadKind", "repeatedPros", "details", "explanation", "confidence"],
     "properties": {
         "outcome": {"type": "string", "enum": ["resolved", "cannot_resolve"]},
         "lines": {
@@ -92,6 +93,7 @@ OUTPUT_SCHEMA = {
         },
         "threadKind": {"type": "string", "enum": ["single_remittance", "multiple_payments", "dispute_or_inquiry", "no_remittance",
                                                   "detail_behind_link", "unclear"]},
+        "repeatedPros": {"type": "array", "items": {"type": "string"}},
         "details": {
             "type": "array",
             "items": {
@@ -138,9 +140,15 @@ found in it, and its warnings.
    - the same payment quoted in several sources counts once.
 3. Copy each PRO exactly as written in the source (keep leading zeros and suffixes) with its amount,
    and give the short evidence text where you found it.
+   A line whose identifier fails the PRO format (problem invalid_pro_number; the format is proFormat -
+   digits only, minDigits to maxDigits long, after removing suffixesRemoved) may have been read from
+   the wrong column - an invoice, BOL or reference number. When the source prints a number of the PRO
+   format on that same line or row, give that number as the line's PRO, with the same amount, and the
+   row as evidence. When it does not, keep the identifier as written - never make one up. A corrected
+   PRO that does not fit the format is not accepted.
 4. Call check_lines with your candidate set before answering. Every line must be grounded in its
-   source. Never invent or alter a PRO or amount, and never choose lines just to make the total match:
-   report what the documents show.
+   source. Never invent a PRO or alter an amount (a PRO comes from the source, as in step 3), and never
+   choose lines just to make the total match: report what the documents show.
 5. The stated payment total is fixed. If the correct lines do not reconcile to it - for example the
    email covers several separate payments, or it is a collections inquiry or dispute - answer
    "cannot_resolve" with the lines you believe are right and explain why in one or two sentences an
@@ -151,13 +159,19 @@ found in it, and its warnings.
    When the payment lines are not in the email at all, answer "cannot_resolve" with lines: [] and
    set threadKind: detail_behind_link when the email points to a link or portal holding the remittance
    detail, or no_remittance when it carries no payment information.
-6. Never pick a subset of valid payment lines to match the total (e.g. one of three equal transfers
+6. A PRO on several lines with different amounts (problem conflicting_payment_line) may be real - the
+   payer paid it in parts, or lists a charge and its correction - or a misread (one amount belongs to
+   another line). Read the rows. When the source really lists that PRO on each of those lines with
+   those amounts, keep every such line as written and name the PRO in repeatedPros. When it is a
+   misread, give the corrected lines and leave the PRO out of repeatedPros. repeatedPros is [] when
+   no PRO repeats.
+7. Never pick a subset of valid payment lines to match the total (e.g. one of three equal transfers
    because its date matches). Recovering lines that extraction got wrong or missed is your job;
    choosing between valid payments is the analyst's. If several valid payments are present, answer
    "cannot_resolve". A proposal that drops a valid, grounded line is not accepted.
 
 ## Details (only those in detailsInQuestion)
-7. For each detail in question, decide its value from the evidence and give the exact text you read
+8. For each detail in question, decide its value from the evidence and give the exact text you read
    it from (evidence - copied verbatim from the source, short) and the source id:
    - remittanceDate: the date the payment was made or initiated, as YYYY-MM-DD. A date without a
      year (e.g. "10/02" in the subject) takes the year of the email's sent date. Prefer a payment
@@ -175,7 +189,7 @@ found in it, and its warnings.
 ## Output
 Return ONE JSON object: outcome ("resolved" only when your lines are grounded and reconcile),
 lines [{sourceId, pro, amount, evidence}] (when lineProblem is false, return lines: [] and outcome
-"cannot_resolve" - only the details are in question), threadKind, details [{field, value, sourceId,
+"cannot_resolve" - only the details are in question), threadKind, repeatedPros, details [{field, value, sourceId,
 evidence, reason}] (empty when no detail is in question), explanation, confidence (0..1).
 
 The explanation is shown to the cash application analyst as your reasoning: one or two sentences on

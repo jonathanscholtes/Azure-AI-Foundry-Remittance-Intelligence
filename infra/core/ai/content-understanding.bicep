@@ -6,7 +6,7 @@ param logAnalyticsWorkspaceId string
 param tags object = {}
 
 @description('TPM capacity (thousands of tokens/min) for the gpt-5.5 completion deployment, shared by Content Understanding and the assurance agent. Raise it to avoid 429s under concurrent extraction + agent load.')
-param completionCapacity int = 150
+param completionCapacity int = 250
 
 @description('TPM capacity (thousands of tokens/min) for the embedding deployment used by the policy corpus.')
 param embeddingCapacity int = 50
@@ -14,8 +14,8 @@ param embeddingCapacity int = 50
 @description('Capacity for the Microsoft-Decision-1 deployment (source and thread classification): one unit = one request per minute (60 is the portal maximum for a new deployment). The Function makes at most one call per email, and only for multi-source emails.')
 param decisionCapacity int = 60
 
-@description('TPM capacity (thousands of tokens/min) for the GPT-5.6 Terra reasoning deployment used by the ACH Resolution Expert (hard cases only, ~10-20% of runs).')
-param reasoningCapacity int = 50
+@description('TPM capacity (thousands of tokens/min) for the GPT-5.6 Terra reasoning deployment used by the ACH Resolution Expert (hard cases only, ~10-20% of runs). 50 ran out on a burst of reprocessed runs; calls also retry a rate limit.')
+param reasoningCapacity int = 150
 
 var completionDeploymentName = 'cu-gpt-55'
 // GPT-5.6 Terra: balanced, adjustable-depth reasoning for operational agents. Used by the ACH

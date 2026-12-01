@@ -100,8 +100,11 @@ def route_candidates(
             base_result["paymentLines"] = parsed["paymentLines"]
             base_result["warnings"].extend(parsed["warnings"])
             base_result["strategy"] = "deterministic_parser"
+            if parsed.get("paymentGroups"):  # several payments in one sheet, by the payment column
+                base_result["paymentGroups"] = parsed["paymentGroups"]
             if parsed.get("amountColumns"):  # a sheet read as a statement: candidates validation may prove
                 base_result["amountColumns"] = parsed["amountColumns"]
+                base_result["statementTables"] = parsed.get("statementTables") or []
             metadata_operation = _spreadsheet_metadata(base_result, parsed.get("contextText"), endpoint=endpoint,
                                                        analyzer_id=analyzer_id, analyze=analyze)
             mappings = parsed.get("columnMappings") or ([parsed["columnMapping"]] if parsed.get("columnMapping") else [])
